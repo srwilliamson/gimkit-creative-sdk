@@ -787,16 +787,20 @@ export function estimateBlockCount(program) {
   const countE = (e) => {
     if (!Array.isArray(e)) return 0;
     const [k] = e;
+    // Live Gimkit: Get Property takes its name in a Text block → 2 pieces.
+    if (k === "prop") return 2;
     if (LEAF.has(k)) return 1;
     if (k === "cmp") return 1 + countE(e[2]) + countE(e[3]);
     return 1 + e.slice(1).reduce((n, c) => n + countE(c), 0);
   };
   let n = 0;
   for (const s of program.statements) {
-    if (s.op === "setVar" || s.op === "setProp" || s.op === "setText") n += 1 + countE(s.expr);
-    else if (s.op === "setPropRound") n += 2 + countE(s.expr);
+    // Set Property / Broadcast also take the property / channel name as a Text block (+1).
+    if (s.op === "setVar" || s.op === "setText") n += 1 + countE(s.expr);
+    else if (s.op === "setProp") n += 2 + countE(s.expr);
+    else if (s.op === "setPropRound") n += 3 + countE(s.expr);
     else if (s.op === "reluClamp") n += 5;
-    else if (s.op === "broadcast") n += 1;
+    else if (s.op === "broadcast") n += 2;
     else if (s.op === "block") n += 1 + (s.args || []).reduce((m, a) => m + countE(a.expr), 0);
     else if (s.op === "if") {
       n += 1 + countE(s.cond) + estimateBlockCount({ statements: s.then || [] });

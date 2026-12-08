@@ -529,7 +529,10 @@ await test("lint warns on integers beyond 2^53", () => {
 });
 await test("estimateBlockCount covers the new nodes", () => {
   const n = (src) => estimateBlockCount(parseProgram(src));
-  assert.equal(n('text = "a" + {b}'), 4); // set_text + join + text + getProp
+  assert.equal(n('text = "a" + {b}'), 5); // set_text + join + text + getProp + its name Text block
+  // Live Gimkit counts (2026-12-07): Count's "property clicks = {clicks} + 1" showed 6/75 pieces.
+  assert.equal(n("property clicks = {clicks} + 1"), 6);
+  assert.equal(n('broadcast "go"'), 2);
   assert.equal(n("set A = random(1, 6) % 2"), 6); // set + modulo + random + 1 + 6 + 2
   assert.equal(n("set A = not true"), 3);
   assert.equal(n("set A = player.name"), 2);
