@@ -75,9 +75,21 @@ async function tagPropertyFieldInputs(page) {
     });
 
     const selects = [...root.querySelectorAll(".ant-select")].filter((s) => s.getBoundingClientRect().width > 40);
-    const nameSelect = selects[0];
-    const typeSelect = selects[1];
-    const scopeSelect = selects[2];
+    // Live Gimkit (2026-12-07): every option is a card with an <h5> label. A Text
+    // property's Default Value is itself an ant-select (AutoComplete) and the
+    // "transmit on" / "Broadcast value change" rows add two more, so positions shift
+    // with the type. Match each select to its card label; fall back to positions.
+    const labelOf = (el) => {
+      for (let e = el; e && e !== root; e = e.parentElement) {
+        const h = e.querySelector && e.querySelector("h5");
+        if (h && e.contains(el)) return (h.textContent || "").trim().toLowerCase();
+      }
+      return "";
+    };
+    const byLabel = (re) => selects.find((s) => re.test(labelOf(s)));
+    const nameSelect = byLabel(/^property name$/) || selects[0];
+    const typeSelect = byLabel(/^property type$/) || selects[1];
+    const scopeSelect = byLabel(/^property scope$/) || selects[2];
 
     const nameInput = nameSelect?.querySelector("input:not([type='hidden']):not([type='checkbox'])") ?? null;
     const typeBottom = typeSelect?.getBoundingClientRect().bottom ?? 0;
@@ -97,7 +109,8 @@ async function tagPropertyFieldInputs(page) {
     if (nameInput) nameInput.setAttribute("data-gkc-name-input", "1");
     if (defaultInput) defaultInput.setAttribute("data-gkc-default-input", "1");
 
-    const chip = (i) => (selects[i]?.querySelector(".ant-select-selection-item")?.textContent || "").trim();
+    const chipOf = (sel) => (sel?.querySelector(".ant-select-selection-item")?.textContent || "").trim();
+    const chip = (i) => chipOf([nameSelect, typeSelect, scopeSelect][i]);
     return {
       ok: true,
       hasName: !!nameInput,
@@ -735,8 +748,23 @@ async function ensurePropertyType(page, wantType = "Number") {
 }
 const ensurePropertyTypeNumber = (page) => ensurePropertyType(page, "Number");
 
-/** Scope is ant-select[2], except for True/False properties where the default dropdown shifts it to [3]. */
+/**
+ * Index (among the panel's .ant-select elements) of the one under the "Property Scope"
+ * label. The old guess (2, or 3 when there are >= 4 selects) broke on live Gimkit, where
+ * Text defaults and the transmit/broadcast rows are selects too.
+ */
 async function scopeSelectIndex(panel) {
+  const idx = await panel.evaluate((root) => {
+    const all = [...root.querySelectorAll(".ant-select")];
+    return all.findIndex((sel) => {
+      for (let e = sel; e && e !== root; e = e.parentElement) {
+        const h = e.querySelector && e.querySelector("h5");
+        if (h) return /^property scope$/i.test((h.textContent || "").trim());
+      }
+      return false;
+    });
+  }).catch(() => -1);
+  if (idx >= 0) return idx;
   const n = await panel.locator(".ant-select").count();
   return n >= 4 ? 3 : PROP_SELECT.scope;
 }

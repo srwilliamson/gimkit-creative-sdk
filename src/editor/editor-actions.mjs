@@ -120,11 +120,32 @@ export async function readAddPanelState(page) {
   });
 }
 
+/** True while a block-code editor (Blockly modal, "N/75 pieces placed") is open. */
+async function blockEditorOpen(page) {
+  return page
+    .evaluate(() => {
+      const inj = [...document.querySelectorAll(".injectionDiv")].some((d) => {
+        const r = d.getBoundingClientRect();
+        return r.width > 50 && r.height > 50;
+      });
+      return inj || /\d+\s*\/\s*\d+\s*pieces placed/i.test(document.body?.innerText || "");
+    })
+    .catch(() => false);
+}
+
+/**
+ * Close whatever device UI is open. Live Gimkit stacks it: block-code editor (modal)
+ * → device panel → map. One Escape per level; the block editor's text ("For This
+ * Device", block labels) does not match the panel regex, so check it separately —
+ * otherwise the modal stayed open after a `blocks` action.
+ */
 export async function dismissDevicePanel(page) {
-  const state = await readAddPanelState(page);
-  if (state.deviceDetailOpen) {
+  for (let i = 0; i < 3; i += 1) {
+    const modal = await blockEditorOpen(page);
+    const state = modal ? null : await readAddPanelState(page);
+    if (!modal && !state.deviceDetailOpen) return;
     await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(modal ? 500 : 250);
   }
 }
 

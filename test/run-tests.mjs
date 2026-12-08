@@ -1180,6 +1180,37 @@ await test("live block shapes: property/channel names go into String inputs as T
   assert.equal(st3.getInput("broadcast_message_on_channel").connection.targetBlock().getFieldValue("TEXT"), "t-a");
   assert.equal(res.types.playerName, "current_character_name");
 });
+await test("live Text device: Set Text is set_billboard_text, never set_text_color", () => {
+  const defs = { ...LIVE_DEFS };
+  delete defs.set_text;
+  defs.set_text_color = { previous: true, next: true, inputs: [{ name: "DUMMY", fields: [{ name: "set_text_color_to", value: "#f00" }] }], text: "Set Text Color To #f00" };
+  defs.set_billboard_text = { previous: true, next: true, inputs: [{ name: "set_text", kind: "value" }], text: "Set Text ?" };
+  const { res, ws } = buildWith(defs, 'text = "hits=" + {t_hits}');
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.types.setText, "set_billboard_text");
+  const [st] = ws.getTopBlocks(true);
+  assert.equal(st.getInput("set_text").connection.targetBlock().type, "text_join");
+  assert.equal(ws.getTopBlocks(true).length, 1);
+});
+await test("a value that cannot be plugged in is reported as floating (not ok)", () => {
+  const defs = { ...LIVE_DEFS };
+  delete defs.set_text;
+  defs.set_billboard_text = { previous: true, next: true, text: "Set Text" }; // no input at all
+  const { res } = buildWith(defs, 'text = "x"');
+  assert.equal(res.ok, false);
+  assert.ok(res.unsupported.some((u) => /Set Text value slot|floating/.test(u)), JSON.stringify(res.unsupported));
+});
+await test("append on a hat-less block code continues the existing chain", () => {
+  const { res, ws } = buildWith(LIVE_DEFS, "property q = 2", { clear: false }, (w) => {
+    const old = w.newBlock("set_property");
+    void old;
+  });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.attachedHat, true);
+  const tops = ws.getTopBlocks(true);
+  assert.equal(tops.length, 1);
+  assert.equal(tops[0].nextConnection.targetBlock().type, "set_property");
+});
 await test("a Broadcast / Triggering Player block at top level is not mistaken for a hat (clear removes it)", () => {
   const { res, ws } = buildWith(LIVE_DEFS, "property p = 1", {}, (w) => { w.newBlock("message_broadcaster"); });
   assert.equal(res.ok, true);

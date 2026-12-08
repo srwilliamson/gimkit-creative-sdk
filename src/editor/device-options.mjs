@@ -35,24 +35,47 @@ async function locateOptionField(page, labelPattern) {
       if (!sb) return { ok: false, reason: "no-sidebar" };
 
       const labels = [];
+      const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
+      const selector = ".ant-select, .ant-switch, button[role='switch'], .ant-checkbox, input[type='checkbox'], .ant-radio-group, .ant-segmented, input:not([type='hidden']):not([type='color']):not([type='range']), textarea";
+      // Live Gimkit (2026-12-07): each option is a card whose label is an <h5>, and the
+      // other tabs (Featured / Configuration / …) stay mounted as hidden 0x0 copies.
+      // Prefer a visible <h5> whose text matches; its card holds exactly one control.
       let header = null;
-      for (const el of sb.querySelectorAll("div, span, p, label, h1, h2, h3, h4, strong, b")) {
-        const t = norm(el.textContent);
-        if (!t || t.length > 80) continue;
-        if (el.children.length > 2) continue;
+      let best = null;
+      const h5s = [...sb.querySelectorAll("h5")].filter(visible);
+      for (const h of h5s) {
+        const t = norm(h.textContent);
         if (labels.length < 60 && !labels.includes(t)) labels.push(t);
-        if (!header && re.test(t)) header = el;
+      }
+      const exact = h5s.find((h) => re.test(norm(h.textContent)) && new RegExp("^(?:" + pattern + ")$", "i").test(norm(h.textContent)));
+      header = exact || h5s.find((h) => re.test(norm(h.textContent))) || null;
+      if (header) {
+        for (let e = header.parentElement; e && e !== sb; e = e.parentElement) {
+          if (e.querySelectorAll("h5").length > 1) break; // walked past this option's card
+          const c = [...e.querySelectorAll(selector)].find(visible);
+          if (c) { best = c; break; }
+        }
+      }
+      if (!header) {
+        for (const el of sb.querySelectorAll("div, span, p, label, h1, h2, h3, h4, strong, b")) {
+          const t = norm(el.textContent);
+          if (!t || t.length > 80) continue;
+          if (el.children.length > 2) continue;
+          if (!visible(el)) continue;
+          if (labels.length < 60 && !labels.includes(t)) labels.push(t);
+          if (!header && re.test(t)) header = el;
+        }
       }
       if (!header) return { ok: false, reason: "label-not-found", labels };
       const ht = header.getBoundingClientRect();
 
-      const selector = ".ant-select, .ant-switch, button[role='switch'], .ant-checkbox, input[type='checkbox'], .ant-radio-group, .ant-segmented, input:not([type='hidden']):not([type='color']):not([type='range']), textarea";
-      let best = null;
       let bestScore = Infinity;
-      for (const c of sb.querySelectorAll(selector)) {
+      if (!best) for (const c of sb.querySelectorAll(selector)) {
         if (header.contains(c)) continue;
+        if (!visible(c)) continue;
         const r = c.getBoundingClientRect();
         if (r.width < 14 || r.height < 10) continue;
+        if (/search all options/i.test(c.getAttribute?.("placeholder") || "")) continue;
         const dy = r.top - ht.bottom;
         const sameRow = r.top < ht.bottom && r.bottom > ht.top;
         const score = sameRow ? Math.abs(r.left - ht.right) / 10 : dy;
@@ -67,9 +90,16 @@ async function locateOptionField(page, labelPattern) {
       sb.querySelectorAll("[data-gkc-option-field]").forEach((e) => e.removeAttribute("data-gkc-option-field"));
       best.setAttribute("data-gkc-option-field", "1");
 
+      if (best.tagName === "INPUT" && best.closest && best.closest(".ant-select")) best = best.closest(".ant-select");
       let kind = "input";
       let current = "";
-      if (best.classList.contains("ant-select") || best.querySelector?.(".ant-select")) {
+      if (best.classList.contains("ant-select-auto-complete")) {
+        // Free-text field with suggestions (Button Message, channel names, Text defaults):
+        // the value lives in the inner <input>, not in a selection chip.
+        kind = "autocomplete";
+        const inner = best.querySelector("input");
+        current = inner ? inner.value : "";
+      } else if (best.classList.contains("ant-select") || best.querySelector?.(".ant-select")) {
         kind = "select";
         current = norm(best.querySelector(".ant-select-selection-item")?.textContent || "");
       } else if (best.classList.contains("ant-switch") || best.getAttribute("role") === "switch") {
@@ -88,9 +118,9 @@ async function locateOptionField(page, labelPattern) {
       } else {
         current = best.value ?? "";
       }
-      const clickEl = kind === "select" ? best.querySelector(".ant-select-selector") || best : best;
+      const clickEl = kind === "select" || kind === "autocomplete" ? best.querySelector(".ant-select-selector") || best : best;
       const r = clickEl.getBoundingClientRect();
-      return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, kind, current, label: norm(header.textContent).slice(0, 60) };
+      return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, hx: ht.left + Math.min(ht.width, 100) / 2, hy: ht.top + ht.height / 2, kind, current, label: norm(header.textContent).slice(0, 60) };
     },
     { minLeft: SIDEBAR_MIN_LEFT, pattern: labelPattern },
   );
@@ -149,6 +179,18 @@ async function driveOptionField(page, field, value) {
     }
     await page.waitForTimeout(300);
     await page.keyboard.press("Escape").catch(() => {});
+  } else if (field.kind === "autocomplete") {
+    if (String(field.current).trim() !== String(value).trim()) {
+      await page.mouse.click(field.x, field.y);
+      await page.waitForTimeout(150);
+      await page.keyboard.press("Control+A").catch(() => {});
+      await page.keyboard.press("Delete").catch(() => {});
+      await page.keyboard.type(String(value), { delay: 30 });
+      await page.waitForTimeout(250);
+      // Enter/Tab would commit a highlighted suggestion; a click on the label commits the text.
+      await page.mouse.click(field.hx, field.hy);
+      await page.waitForTimeout(350);
+    }
   } else if (field.kind === "switch" || field.kind === "checkbox") {
     const wantOn = value === true || /^(yes|true|on|1)$/i.test(String(value));
     const isOn = field.current === "true";
@@ -178,6 +220,7 @@ async function driveOptionField(page, field, value) {
   return page.evaluate(() => {
     const el = document.querySelector("[data-gkc-option-field='1']");
     if (!el) return "";
+    if (el.classList.contains("ant-select-auto-complete")) return (el.querySelector("input")?.value || "").trim();
     const chip = el.querySelector?.(".ant-select-selection-item");
     if (chip) return (chip.textContent || "").trim();
     if (el.classList.contains("ant-switch") || el.getAttribute("role") === "switch") return el.classList.contains("ant-switch-checked") || el.getAttribute("aria-checked") === "true" ? "true" : "false";

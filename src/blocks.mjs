@@ -858,7 +858,9 @@ function gkcBuild(program, opts) {
     length:  findType(["text_length"], /text_length/i),
     tostr:   findType(["convert_number_to_text","number_to_text","gamHud_numberToText"], /number.*to.*text|to_?text|numtotext/i),
     tonum:   findType(["convert_text_to_number","text_to_number","gamHud_textToNumber"], /text.*to.*number|to_?number|texttonum/i),
-    setText: findType(["set_text","gamHud_setText","text_set"], /set_?text|text_?set/i),
+    // Live Gimkit Text device: "Set Text ?" is set_billboard_text (input "set_text").
+    // A loose /set_?text/ matched set_text_color ("Set Text Color To #f00") — keep it exact.
+    setText: findType(["set_billboard_text","set_text","gamHud_setText","text_set"], /^set_?text$|billboard_text|^text_?set$/i),
     playerName: findType(["current_character_name","triggering_player_name","gamHud_triggeringPlayerName"], /triggering.*player.*name|player.*name|character_name/i),
     playerTeam: findType(["current_character_team_number","triggering_player_team_number","gamHud_triggeringPlayerTeam"], /triggering.*player.*team|player.*team|character_team/i),
     playerScore: findType(["triggering_player_score","gamHud_triggeringPlayerScore"], /triggering.*player.*score|player.*score/i),
@@ -878,6 +880,8 @@ function gkcBuild(program, opts) {
 
   const tops0 = ws.getTopBlocks ? ws.getTopBlocks(true) : [];
   let hat = tops0.find(isHatBlock) || null;
+  // Append on a hat-less (live Gimkit) block code: continue the existing statement chain.
+  const oldRoot = !hat && !opts.clear ? tops0.find((t) => t.previousConnection && !t.outputConnection) || null : null;
 
   if (opts.clear) {
     if (hat && hat.nextConnection && hat.nextConnection.targetBlock()) {
@@ -1082,7 +1086,7 @@ function gkcBuild(program, opts) {
           // Set Text wants a text value: numbers/expressions are wrapped in a join with "" (Blockly type check).
           const textLike = (e) => Array.isArray(e) && (e[0] === "text" || e[0] === "join" || e[0] === "tostr" || (e[0] === "player" && e[1] === "name"));
           const valueExpr = textLike(s.expr) || !T.join ? s.expr : ["join", s.expr, ["text", ""]];
-          connectValue(b, ["TEXT","text","VALUE","value"], buildExpr(valueExpr));
+          if (!connectValue(b, ["set_text","TEXT","text","VALUE","value"], buildExpr(valueExpr))) unsupported.push("Set Text value slot");
         }
       }
       else if (s.op === "reluClamp") { b = buildStatements([{ op: "if", cond: ["cmp","<",["var",s.name],["num",0]], then: [{ op:"setVar", name:s.name, expr:["num",0] }] }])[0]; }
@@ -1138,13 +1142,25 @@ function gkcBuild(program, opts) {
   let noHat = false;
   if (!hat && statements[0]) {
     noHat = true;
-    let cur = statements[0];
+    if (oldRoot && oldRoot !== statements[0]) {
+      let tail = oldRoot;
+      let g = 0;
+      while (tail.nextConnection && tail.nextConnection.targetBlock() && g++ < 400) tail = tail.nextConnection.targetBlock();
+      try { if (tail.nextConnection && statements[0].previousConnection) tail.nextConnection.connect(statements[0].previousConnection); } catch (e) {}
+    }
+    const root = oldRoot || statements[0];
+    let cur = root;
     const reached = new Set();
     let guard = 0;
     while (cur && guard++ < 400) { reached.add(cur); cur = cur.nextConnection && cur.nextConnection.targetBlock(); }
-    const isTop = !statements[0].getParent || !statements[0].getParent();
+    const isTop = !root.getParent || !root.getParent();
     attachedHat = isTop && statements.every((st) => reached.has(st));
   }
+  // Any NEW top-level block other than the program's own chain is dead code: an
+  // expression that could not be plugged in (wrong input name / type check), etc.
+  const rootTop = hat || oldRoot || statements[0] || null;
+  const floating = (ws.getTopBlocks ? ws.getTopBlocks(false) : []).filter((t) => t !== rootTop && !tops0.includes(t) && !statements.includes(t));
+  if (floating.length) unsupported.push("floating blocks (not connected): " + floating.map((t) => t.type).join(","));
   if (ws.render) ws.render();
   // Same as the workspace's right-click "Clean Up Blocks" + centre: the hat and its chain
   // end up in a tidy column, in view, instead of wherever the editor spawned the hat.
