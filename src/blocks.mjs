@@ -28,6 +28,8 @@
  * is `weight1 - 1`, which the linter rejects (variable never assigned).
  */
 
+import { BLOCKLY_SHIM } from "./editor/blockly-shim.mjs";
+
 // Inner text of `{...}` that counts as a property reference (vs. an if-block body):
 // starts with a non-space, contains no `{ } = ;` or newline (statement bodies do).
 export const PROP_REF_INNER = /^[^\s{}=;\n][^{}=;\n]*$/;
@@ -816,9 +818,10 @@ export function estimateBlockCount(program) {
  * chain hanging under the hat) so re-running a script is idempotent.
  */
 export const IN_PAGE_BUILDER = `
+${BLOCKLY_SHIM}
 function gkcBuild(program, opts) {
   opts = Object.assign({ clear: true }, opts || {});
-  const B = window.Blockly;
+  const B = gkcBlockly();
   if (!B) return { ok: false, reason: "no-blockly" };
   const ws = B.getMainWorkspace && B.getMainWorkspace();
   if (!ws) return { ok: false, reason: "no-workspace" };
@@ -852,20 +855,22 @@ function gkcBuild(program, opts) {
     tostr:   findType(["convert_number_to_text","number_to_text","gamHud_numberToText"], /number.*to.*text|to_?text|numtotext/i),
     tonum:   findType(["convert_text_to_number","text_to_number","gamHud_textToNumber"], /text.*to.*number|to_?number|texttonum/i),
     setText: findType(["set_text","gamHud_setText","text_set"], /set_?text|text_?set/i),
-    playerName: findType(["triggering_player_name","gamHud_triggeringPlayerName"], /triggering.*player.*name|player.*name/i),
-    playerTeam: findType(["triggering_player_team_number","gamHud_triggeringPlayerTeam"], /triggering.*player.*team|player.*team/i),
+    playerName: findType(["current_character_name","triggering_player_name","gamHud_triggeringPlayerName"], /triggering.*player.*name|player.*name|character_name/i),
+    playerTeam: findType(["current_character_team_number","triggering_player_team_number","gamHud_triggeringPlayerTeam"], /triggering.*player.*team|player.*team|character_team/i),
     playerScore: findType(["triggering_player_score","gamHud_triggeringPlayerScore"], /triggering.*player.*score|player.*score/i),
-    broadcast: findType(["broadcast_message_on_channel","gamHud_broadcast","broadcastOnChannel"], /broadcast.*channel|channel.*broadcast|broadcast/i),
+    broadcast: findType(["message_broadcaster","broadcast_message_on_channel","gamHud_broadcast","broadcastOnChannel"], /broadcast.*channel|channel.*broadcast|broadcast/i),
   };
 
   const missing = ["setProp","getProp","setVar","getVar","num","arith","ifb","compare"].filter((k) => !T[k]);
   if (missing.length) return { ok: false, reason: "missing-types:" + missing.join(","), types: T, registrySample: registry.slice(0, 80) };
 
   const unsupported = [];
-  const isHatBlock = (t) => {
-    const s = ((t.type || "") + " " + (t.toString ? t.toString() : "")).toLowerCase();
-    return /when|receiv|trigger|event|channel/.test(s) || (!!t.nextConnection && !t.previousConnection && !t.outputConnection);
-  };
+  // A hat is structural: next connection, no previous, no output. (Text matching on
+  // "channel"/"trigger" wrongly made Broadcast Message On Channel and Triggering
+  // Player's Score look like hats.) Live Gimkit block codes have NO hat block: the
+  // event is chosen when the block code is created and the workspace holds just the
+  // statement chain.
+  const isHatBlock = (t) => !!t.nextConnection && !t.previousConnection && !t.outputConnection;
 
   const tops0 = ws.getTopBlocks ? ws.getTopBlocks(true) : [];
   let hat = tops0.find(isHatBlock) || null;
@@ -949,12 +954,27 @@ function gkcBuild(program, opts) {
     if (!v && ws.createVariable) v = ws.createVariable(name);
     return v ? (v.getId ? v.getId() : v.id_) : name;
   };
+  // Gimkit's Set/Get Property and Broadcast take the property / channel name in a
+  // String VALUE input ("set_property", "get_property", "broadcast_message_on_channel"),
+  // not a field. Try fields (older/mock editors), then the named inputs, then the first
+  // free value input, plugging in a Text block.
+  const setNameSlot = (block, fieldNames, inputNames, value) => {
+    for (const n of fieldNames) {
+      try { if (block.getField && block.getField(n)) { block.setFieldValue(value, n); return true; } } catch (e) {}
+    }
+    if (!T.text) return false;
+    const t = newBlock(T.text);
+    setFieldMulti(t, ["TEXT","text","value"], String(value));
+    if (connectValue(block, inputNames, t)) return true;
+    try { t.dispose(false); } catch (e) {}
+    return false;
+  };
   const need = (key, label) => { if (!T[key]) { unsupported.push(label); return false; } return true; };
 
   const mkNum = (n) => { const b = newBlock(T.num); setFieldMulti(b, ["NUM","num","number"], String(n)); return b; };
   const mkText = (s) => { if (!need("text", 'text "' + s + '"')) return mkNum(0); const b = newBlock(T.text); setFieldMulti(b, ["TEXT","text","value"], String(s)); return b; };
   const mkBool = (v) => { if (!need("bool", "true/false")) return mkNum(v ? 1 : 0); const b = newBlock(T.bool); setFieldMulti(b, ["BOOL","bool"], v ? "TRUE" : "FALSE"); return b; };
-  const mkGetProp = (p) => { const b = newBlock(T.getProp); setFieldMulti(b, ["PROPERTY","property","FIELD","var","VAR","value"], p); return b; };
+  const mkGetProp = (p) => { const b = newBlock(T.getProp); if (!setNameSlot(b, ["PROPERTY","property","FIELD","var","VAR","value"], ["get_property","PROPERTY","property","NAME"], p)) unsupported.push("Get Property name slot"); return b; };
   const mkGetVar = (n) => { const b = newBlock(T.getVar); setFieldMulti(b, ["VAR","var","VARIABLE"], varId(n)); return b; };
   const mkArith = (op, a, b2) => { const b = newBlock(T.arith); setFieldMulti(b, ["OP","op"], op); connectValue(b, ["A","a"], a); connectValue(b, ["B","b"], b2); return b; };
   const cmpMap = { "<":"LT", ">":"GT", "<=":"LTE", ">=":"GTE", "==":"EQ", "!=":"NEQ" };
@@ -1045,8 +1065,13 @@ function gkcBuild(program, opts) {
       let b = null;
       if (s.op === "declare") { varId(s.name); continue; }
       else if (s.op === "setVar") { b = newBlock(T.setVar); setFieldMulti(b, ["VAR","var","VARIABLE"], varId(s.name)); connectValue(b, ["VALUE","value"], buildExpr(s.expr)); }
-      else if (s.op === "setProp") { b = newBlock(T.setProp); setFieldMulti(b, ["PROPERTY","property","FIELD"], s.prop); connectValue(b, ["VALUE","value","NUM"], buildExpr(s.expr)); }
-      else if (s.op === "setPropRound") { b = newBlock(T.setProp); setFieldMulti(b, ["PROPERTY","property","FIELD"], s.prop); connectValue(b, ["VALUE","value","NUM"], buildExpr(["round", s.expr])); }
+      else if (s.op === "setProp" || s.op === "setPropRound") {
+        b = newBlock(T.setProp);
+        // name first, so the "first free value input" fallback can only pick the name slot
+        if (!setNameSlot(b, ["PROPERTY","property","FIELD"], ["set_property","PROPERTY","property","NAME"], s.prop)) unsupported.push("Set Property name slot");
+        const v = buildExpr(s.op === "setPropRound" ? ["round", s.expr] : s.expr);
+        if (!connectValue(b, ["value","VALUE","NUM"], v)) unsupported.push("Set Property value slot");
+      }
       else if (s.op === "setText") {
         if (need("setText", "text = ... (Set Text)")) {
           b = newBlock(T.setText);
@@ -1058,7 +1083,7 @@ function gkcBuild(program, opts) {
       }
       else if (s.op === "reluClamp") { b = buildStatements([{ op: "if", cond: ["cmp","<",["var",s.name],["num",0]], then: [{ op:"setVar", name:s.name, expr:["num",0] }] }])[0]; }
       else if (s.op === "broadcast") {
-        if (need("broadcast", 'broadcast "' + s.channel + '"')) { b = newBlock(T.broadcast); if (!setFieldMulti(b, ["CHANNEL","channel","TEXT","text"], s.channel)) connectValue(b, ["CHANNEL","channel","TEXT","text"], mkText(s.channel)); }
+        if (need("broadcast", 'broadcast "' + s.channel + '"')) { b = newBlock(T.broadcast); if (!setNameSlot(b, ["CHANNEL","channel"], ["broadcast_message_on_channel","CHANNEL","channel","TEXT","text"], s.channel)) unsupported.push("Broadcast channel slot"); }
       }
       else if (s.op === "block") { b = buildGeneric(s); }
       else if (s.op === "if") {
@@ -1104,6 +1129,18 @@ function gkcBuild(program, opts) {
     guard = 0;
     while (cur && guard++ < 400) { if (cur === statements[0]) { attachedHat = true; break; } cur = cur.nextConnection && cur.nextConnection.targetBlock(); }
   }
+  // No hat anywhere (live Gimkit): the block code IS the top-level chain. Count it as
+  // attached when statements[0] is a top block and every statement hangs off it.
+  let noHat = false;
+  if (!hat && statements[0]) {
+    noHat = true;
+    let cur = statements[0];
+    const reached = new Set();
+    let guard = 0;
+    while (cur && guard++ < 400) { reached.add(cur); cur = cur.nextConnection && cur.nextConnection.targetBlock(); }
+    const isTop = !statements[0].getParent || !statements[0].getParent();
+    attachedHat = isTop && statements.every((st) => reached.has(st));
+  }
   if (ws.render) ws.render();
   // Same as the workspace's right-click "Clean Up Blocks" + centre: the hat and its chain
   // end up in a tidy column, in view, instead of wherever the editor spawned the hat.
@@ -1119,7 +1156,9 @@ function gkcBuild(program, opts) {
     overCap: all.length > ${BLOCK_CAP},
     types: T,
     attachedHat,
+    noHat,
     hatType: hat ? hat.type : null,
+    pieces: all.length,
     unsupported,
     registrySample: unsupported.length ? registry.slice(0, 120) : undefined,
     reason: unsupported.length ? "unsupported:" + unsupported.join("|") : statements.length === 0 ? "nothing-built" : statements.length !== expected ? "partial-build" : null,

@@ -1138,11 +1138,49 @@ await test("missing block types are reported as unsupported with a registry samp
   assert.ok(res.unsupported.includes("% (remainder)"));
   assert.ok(Array.isArray(res.registrySample) && res.registrySample.length > 0);
 });
-await test("no event hat → attachedHat false (executor fails with not-attached-to-event-hat)", () => {
-  const { res } = buildWith(STD_DEFS, "set A = 1");
+await test("no hat (live Gimkit block code) → the top-level chain is the program, attached", () => {
+  const { res, ws } = buildWith(STD_DEFS, "set A = 1\nproperty p = A");
   assert.equal(res.ok, true);
-  assert.equal(res.attachedHat, false);
+  assert.equal(res.noHat, true);
+  assert.equal(res.attachedHat, true);
   assert.equal(res.hatType, null);
+  const tops = ws.getTopBlocks(true);
+  assert.equal(tops.length, 1);
+  assert.equal(tops[0].type, "variables_set");
+});
+// Shapes dumped from the live editor (2026-12-07): names are String VALUE inputs, not fields.
+const LIVE_DEFS = {
+  ...Object.fromEntries(Object.entries(STD_DEFS).filter(([k]) => !/gamHud|broadcast_message_on_channel|triggering_player_name|when_receiving/.test(k))),
+  set_property: { previous: true, next: true, inputs: [{ name: "set_property", kind: "value" }, { name: "value", kind: "value" }], text: "Set Property ? Value ?" },
+  get_property: { output: true, inputs: [{ name: "get_property", kind: "value" }], text: "Get Property ?" },
+  message_broadcaster: { previous: true, next: true, inputs: [{ name: "broadcast_message_on_channel", kind: "value" }], text: "Broadcast Message On Channel ?" },
+  current_character_name: { output: true, text: "Triggering Player's Name" },
+  triggering_player_score: { output: true, text: "Triggering Player's Score" },
+};
+await test("live block shapes: property/channel names go into String inputs as Text blocks; no hat", () => {
+  const { res, ws } = buildWith(LIVE_DEFS, 'property n = player.name\nproperty c = {c} + 1\nbroadcast "t-a"');
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.attachedHat, true);
+  const [st1] = ws.getTopBlocks(true);
+  assert.equal(st1.type, "set_property");
+  assert.equal(st1.getInput("set_property").connection.targetBlock().type, "text");
+  assert.equal(st1.getInput("set_property").connection.targetBlock().getFieldValue("TEXT"), "n");
+  assert.equal(st1.getInput("value").connection.targetBlock().type, "current_character_name");
+  const st2 = st1.nextConnection.targetBlock();
+  const add = st2.getInput("value").connection.targetBlock();
+  assert.equal(add.type, "math_arithmetic");
+  const get = add.getInput("A").connection.targetBlock();
+  assert.equal(get.type, "get_property");
+  assert.equal(get.getInput("get_property").connection.targetBlock().getFieldValue("TEXT"), "c");
+  const st3 = st2.nextConnection.targetBlock();
+  assert.equal(st3.type, "message_broadcaster");
+  assert.equal(st3.getInput("broadcast_message_on_channel").connection.targetBlock().getFieldValue("TEXT"), "t-a");
+  assert.equal(res.types.playerName, "current_character_name");
+});
+await test("a Broadcast / Triggering Player block at top level is not mistaken for a hat (clear removes it)", () => {
+  const { res, ws } = buildWith(LIVE_DEFS, "property p = 1", {}, (w) => { w.newBlock("message_broadcaster"); });
+  assert.equal(res.ok, true);
+  assert.deepEqual(ws.getTopBlocks(true).map((b) => b.type), ["set_property"]);
 });
 await test("core types missing → missing-types reason", () => {
   const defs = { ...STD_DEFS };

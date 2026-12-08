@@ -921,6 +921,11 @@ async function focusChannelInput(page, kind) {
         if (!t || t.length > 70) continue;
         if (avoidRe.test(t)) continue;
         if (headerRe.test(t)) {
+          // Gimkit keeps the other tabs (Featured / Availability / Channels) mounted but
+          // hidden (0x0 rects). A hidden header has top=0, which made the search-options
+          // box look "just below" it and swallowed the typed channel name.
+          const hr = el.getBoundingClientRect();
+          if (hr.width < 2 || hr.height < 2) continue;
           header = el;
           break;
         }
@@ -939,6 +944,7 @@ async function focusChannelInput(page, kind) {
       for (const c of cands) {
         const r = c.getBoundingClientRect();
         if (r.width < 60 || r.height < 10) continue;
+        if (c.matches?.("input.ant-input-lg") || /search all options/i.test(c.getAttribute?.("placeholder") || "")) continue;
         const dy = r.top - ht.bottom;
         if (dy < -6 || dy > 220) continue; // must be right under this header
         if (dy < bestDy) {
@@ -962,6 +968,8 @@ async function focusChannelInput(page, kind) {
         x: r.left + r.width / 2,
         y: r.top + r.height / 2,
         isSelect,
+        hx: ht.left + Math.min(ht.width, 120) / 2,
+        hy: ht.top + ht.height / 2,
         header: (header.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40),
       };
     },
@@ -1044,20 +1052,14 @@ async function fillChannelField(page, channel, kind) {
   await page.keyboard.press("Delete").catch(() => {});
   await page.keyboard.type(String(channel), { delay: 50 });
 
-  // Poll for the create/matching dropdown option (it can take a moment to appear).
-  let clicked = false;
-  for (let i = 0; i < 4 && !clicked; i += 1) {
-    await page.waitForTimeout(300);
-    clicked = await pickChannelOption(page, channel);
-  }
-  if (!clicked) {
-    cfgLog(`  [channel ${kind}] no dropdown option — Enter to create`);
-    await page.keyboard.press("Enter").catch(() => {});
-  }
-  await page.waitForTimeout(250);
-  // Real blur via Tab — this is what makes Gimkit persist the value (synthetic blur does not).
-  await page.keyboard.press("Tab").catch(() => {});
+  // Live Gimkit (2026-12): the channel field is an ant AutoComplete that suggests
+  // EXISTING channels containing the typed text. Enter/Tab commit the highlighted
+  // suggestion (typing "t-c" can save "t-click"), and Escape while the dropdown is
+  // open throws the typed text away. A real mouse click on the field's own header
+  // closes the dropdown and commits exactly what was typed.
   await page.waitForTimeout(300);
+  await page.mouse.click(focus.hx, focus.hy);
+  await page.waitForTimeout(500);
 
   const readBack = await readChannelField(page);
   cfgLog(`  [channel ${kind}] committed "${channel}" readBack="${readBack}"`);
