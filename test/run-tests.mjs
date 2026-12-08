@@ -161,10 +161,13 @@ await test("property names with dashes/spaces in Set Property statements", () =>
   assert.deepEqual(p.statements.slice(1).map((s) => s.prop), ["weight1-1", "net output", "Some Prop"]);
   assert.match(formatProgram(p), /property \{weight1-1\} = A/);
 });
-await test("lint warns when a program would exceed the block cap", () => {
+await test("lint errors when a program would exceed the block cap (Gimkit discards it)", () => {
   const big = ["set A = 1", ...Array.from({ length: 40 }, (_, i) => `property p${i} = A + ${i}`)].join("\n");
-  const { warnings } = lintProgram(parseProgram(big));
-  assert.ok(warnings.some((w) => /blocks; Gimkit refuses more than/.test(w)));
+  assert.throws(() => parseProgram(big), /blocks; Gimkit allows 75 per block code and silently discards/);
+  // exactly 75 pieces: live-verified "75/75 pieces placed", saved and kept
+  const ok = Array.from({ length: 25 }, (_, i) => `property t = "x${i}"`).join("\n");
+  assert.equal(estimateBlockCount(parseProgram(ok)), 75);
+  assert.ok(!lintProgram(parseProgram(ok)).errors.some((w) => /per block code/.test(w)));
 });
 await test("formatProgram round-trips", () => {
   const src = "set A = {input1}\nproperty output1 = A";
@@ -533,8 +536,9 @@ await test("estimateBlockCount covers the new nodes", () => {
   // Live Gimkit counts (2026-12-07): Count's "property clicks = {clicks} + 1" showed 6/75 pieces.
   assert.equal(n("property clicks = {clicks} + 1"), 6);
   assert.equal(n('broadcast "go"'), 2);
-  assert.equal(n("set A = random(1, 6) % 2"), 6); // set + modulo + random + 1 + 6 + 2
-  assert.equal(n("set A = not true"), 3);
+  // live Gimkit: % = a - b*floor(a/b) → set + (minus, mult, floor, div) + random(3)x2 + 2x2
+  assert.equal(n("set A = random(1, 6) % 2"), 13);
+  assert.equal(n("set A = not true"), 4); // set + compare(== false) + true + false
   assert.equal(n("set A = player.name"), 2);
   assert.equal(n('block "End Game"'), 1);
   assert.equal(n('block "Feed" "hi", 2'), 3);
@@ -1138,8 +1142,12 @@ await test("missing block types are reported as unsupported with a registry samp
   assert.equal(res.ok, false);
   assert.match(res.reason, /unsupported/);
   assert.ok(res.unsupported.includes("text = ... (Set Text)"), JSON.stringify(res.unsupported));
-  assert.ok(res.unsupported.includes("% (remainder)"));
+  assert.ok(!res.unsupported.some((u) => /%/.test(u)), "% falls back to a - b*floor(a/b)");
   assert.ok(Array.isArray(res.registrySample) && res.registrySample.length > 0);
+  const noRound = { ...defs };
+  delete noRound.math_round;
+  const r2 = buildWith(noRound, "set A = 5 % 2", {}, withHat).res;
+  assert.ok(r2.unsupported.includes("% (needs Round down)"), JSON.stringify(r2.unsupported));
 });
 await test("no hat (live Gimkit block code) → the top-level chain is the program, attached", () => {
   const { res, ws } = buildWith(STD_DEFS, "set A = 1\nproperty p = A");
@@ -1160,6 +1168,7 @@ const LIVE_DEFS = {
   current_character_name: { output: true, text: "Triggering Player's Name" },
   triggering_player_score: { output: true, text: "Triggering Player's Score" },
 };
+const LIVE_DEFS_NO_HIDDEN = () => { const d = { ...LIVE_DEFS }; delete d.math_modulo; delete d.logic_negate; return d; };
 await test("live block shapes: property/channel names go into String inputs as Text blocks; no hat", () => {
   const { res, ws } = buildWith(LIVE_DEFS, 'property n = player.name\nproperty c = {c} + 1\nbroadcast "t-a"');
   assert.equal(res.ok, true, JSON.stringify(res));
@@ -1210,6 +1219,26 @@ await test("append on a hat-less block code continues the existing chain", () =>
   const tops = ws.getTopBlocks(true);
   assert.equal(tops.length, 1);
   assert.equal(tops[0].nextConnection.targetBlock().type, "set_property");
+});
+await test("live (no math_modulo / logic_negate): % → a - b*floor(a/b), not x → x = false", () => {
+  const { res, ws } = buildWith(LIVE_DEFS_NO_HIDDEN(), "set A = {r} % 7\nif not (A > 1) { set A = 0 }");
+  assert.equal(res.ok, true, JSON.stringify(res));
+  const [setA] = ws.getTopBlocks(true);
+  const minus = setA.getInput("VALUE").connection.targetBlock();
+  assert.equal(minus.type, "math_arithmetic");
+  assert.equal(minus.getFieldValue("OP"), "MINUS");
+  assert.equal(minus.getInput("A").connection.targetBlock().type, "get_property");
+  const mult = minus.getInput("B").connection.targetBlock();
+  assert.equal(mult.getFieldValue("OP"), "MULTIPLY");
+  const floor = mult.getInput("B").connection.targetBlock();
+  assert.equal(floor.type, "math_round");
+  assert.equal(floor.getFieldValue("OP"), "ROUNDDOWN");
+  assert.equal(floor.getInput("NUM").connection.targetBlock().getFieldValue("OP"), "DIVIDE");
+  const ifb = setA.nextConnection.targetBlock();
+  const cond = ifb.getInput("IF0").connection.targetBlock();
+  assert.equal(cond.type, "logic_compare");
+  assert.equal(cond.getInput("B").connection.targetBlock().getFieldValue("BOOL"), "FALSE");
+  assert.ok(!ws.getAllBlocks().some((b) => b.type === "math_modulo" || b.type === "logic_negate"));
 });
 await test("a Broadcast / Triggering Player block at top level is not mistaken for a hat (clear removes it)", () => {
   const { res, ws } = buildWith(LIVE_DEFS, "property p = 1", {}, (w) => { w.newBlock("message_broadcaster"); });

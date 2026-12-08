@@ -9,8 +9,8 @@
  * older editors) and otherwise a small facade:
  *
  *   getMainWorkspace()  the open workspace (null when no block-code editor is open)
- *   Blocks              { type: true } for every type in the workspace's toolbox,
- *                       plus extra registered types that instantiate (math_modulo …)
+ *   Blocks              { type: true } for every type in the workspace's toolbox
+ *   hiddenTypes         registered types missing from the toolbox (never used: see below)
  *   INPUT_VALUE         1 (Blockly ConnectionType.INPUT_VALUE)
  *   utils.xml           createElement for mutations
  *   toolbox             [{ name, types }] as shown in the editor's categories
@@ -72,6 +72,7 @@ function gkcBlockly() {
   const ws = findWs();
   const toolbox = [];
   const Blocks = {};
+  const hiddenTypes = [];
   if (ws) {
     const walk = (n, cat) => {
       if (!n) return;
@@ -88,11 +89,14 @@ function gkcBlockly() {
     };
     const lt = ws.options && ws.options.languageTree;
     walk(lt && (lt.contents || lt), null);
-    // Registered but not in the toolbox (Gimkit hides them): only kept if they instantiate.
+    // Registered but NOT in the toolbox (math_modulo "remainder of", logic_negate, …):
+    // the editor accepts and saves them, but live Gimkit (2026-12-07) never runs a block
+    // code that contains math_modulo — the whole program is dead. So they are listed
+    // for diagnosis only and never offered to the builder.
     const extras = ["math_modulo", "logic_negate", "logic_ternary", "math_constrain", "text_isEmpty", "controls_repeat_ext", "controls_whileUntil"];
     for (const t of extras) {
       if (Blocks[t]) continue;
-      try { const b = ws.newBlock(t); b.dispose(false); Blocks[t] = "hidden"; } catch (e) {}
+      try { const b = ws.newBlock(t); b.dispose(false); hiddenTypes.push(t); } catch (e) {}
     }
   }
   return {
@@ -101,6 +105,7 @@ function gkcBlockly() {
     getMainWorkspace: () => ws,
     Blocks,
     toolbox,
+    hiddenTypes,
     INPUT_VALUE: 1,
     NEXT_STATEMENT: 3,
     utils: { xml: { createElement: (tag) => document.createElementNS("https://developers.google.com/blockly/xml", tag) } },

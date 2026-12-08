@@ -25,7 +25,7 @@ gimkit-creative-sdk/
   src/probe.mjs      gkc probe — dump the live Blockly registry / sidebar labels to build-output/probe.json
   src/editor/        low-level Gimkit editor primitives (block-code.mjs, device-options.mjs, ...)
   examples/          xor-nn.gkc, hello.gkc, counter.map.json
-  test/              106 offline tests — `npm test`
+  test/              112 offline tests — `npm test`
 ```
 
 ## Pipeline
@@ -107,10 +107,17 @@ Positions: `at r2c1` (grid), `at 400,300` (pixels), `at "Some Device"` (named),
 or omitted → looked up by the command's own name. Every `place` registers its
 name, so the rest of the script never repeats coordinates.
 
-Block programs are compiled to Blockly via the page's own `window.Blockly` API
-(block types discovered at runtime), chained, and attached under the event hat
+Block programs are compiled to Blockly through the open block-code workspace
+(live Gimkit exposes no `window.Blockly` API; `src/editor/blockly-shim.mjs` finds
+the workspace via React and takes the block types from its toolbox), chained, and
+placed as the block code's single top-level chain (live block codes have no event
+hat: the event is picked when the block code is created)
 block — no flyout dragging. `gkc blocks "<program>"` prints the AST and block
-count (Gimkit caps ≈ 75 blocks per workspace).
+count. Gimkit allows exactly 75 *pieces* per block code ("N/75 pieces placed");
+every block counts, including the Text block that holds a property or channel
+name, so `property clicks = {clicks} + 1` is 6 pieces. Above 75 the editor shows
+e.g. "78/75 pieces placed" and silently discards the whole edit on close (the last
+saved version stays), so the SDK treats > 75 as an error.
 
 ### Block vocabulary (construct → Gimkit block)
 
@@ -120,9 +127,9 @@ count (Gimkit caps ≈ 75 blocks per workspace).
 | `property name = expr` | Set Property | `property n = round(expr)` uses the Round block |
 | `set A = expr` / `A = expr` / `var A` | Set variable / Get variable | variables start at 0 in Gimkit |
 | `+ - * /` | Arithmetic (ADD MINUS MULTIPLY DIVIDE) | DIVIDE keeps decimals |
-| `%` | Remainder of ÷ | true modulo (sign of the divisor) |
+| `%` | `a - b × round down(a ÷ b)` | true modulo (sign of the divisor). Gimkit's "remainder of" block is hidden from the toolbox and a block code containing it never runs, so it is never used (costs 4 + 2×(a+b) pieces) |
 | `< > <= >= == !=` | Compare | same-type operands only |
-| `and` `or` `not` (`&&` `\|\|` `!`) | Logic operation / Not | operands must be true/false |
+| `and` `or` `not` (`&&` `\|\|` `!`) | Logic operation; `not x` → `x = false` (Compare) | operands must be true/false; the "not" block is hidden in live Gimkit |
 | `true` `false` | Boolean | |
 | `round floor ceil` | Round / Round down / Round up | |
 | `abs sqrt` | Math single (ABS / ROOT) | |
@@ -131,8 +138,8 @@ count (Gimkit caps ≈ 75 blocks per workspace).
 | `"a" + x` (any text operand) | Create text with (join) | numbers are joined as text |
 | `text(x)` / `number(x)` | Convert number → text / text → number | |
 | `len(x)` | Length of text | |
-| `player.name` `player.team` `player.score` | Triggering Player's Name / Team Number / Score | |
-| `text = expr` | Set Text | Text devices only; needs `blocks ... on <channel>` |
+| `player.name` `player.team` `player.score` | Triggering Player's Name / Team Number / Score | types `current_character_name`, `current_character_team_number`, `triggering_player_score`; work inside a Trigger's own "When triggered" code |
+| `text = expr` | Set Text (`set_billboard_text`) | Text devices only; needs `blocks ... on <channel>`. 200 characters shown in full live |
 | `broadcast "ch"` | Broadcast Message On Channel | |
 | `if c { } else if { } else { }` | If / else | |
 | `relu X` | if X < 0 then set X = 0 | |
@@ -194,7 +201,7 @@ Every one of these came from a real way to silently build the wrong map:
 | device placed but never configured | validate warning | an unnamed Property / unwired Button does nothing in-game |
 | > ~100 Property devices | validate warning | Gimkit maps cap out around 128 |
 | default beyond ±2^53 | warning | not exactly representable |
-| > 75 blocks in one program | lint warning | Gimkit's per-device cap |
+| > 75 pieces in one program | error | Gimkit discards the whole edit above 75 pieces |
 
 `gkc check <file>` runs all of these without a browser. `gkc run` runs them
 first and refuses to click anything if there are errors (`--force` overrides,
@@ -208,13 +215,19 @@ spot as *skipped* instead of configuring an empty tile.
   integer defaults, scale weights ×100, type lints across the script.
 - Property and channel names are case-sensitive → exact-match lints with the
   other spelling in the message.
-- ~75 blocks per block code, ~128 Property devices per map → estimate + warn.
+- 75 pieces per block code (error above), ~128 Property devices per map → estimate + warn.
+- Memory (editor labels, live 2026-12-07): Property 10, Button 50, Trigger 40,
+  Text 60, each block code +500 whatever its size. The bar shows whole percent of
+  ≈100,000 (15 devices + 8 block codes = 4%).
 - Only some devices have a Blocks tab (Trigger, Text, Popup, Notification,
   Questioner, Item Granter, Game Overlay, Tag Zone, Knockout Manager,
   Inventory Item Manager, Zone, Vending Machine, Dialogue, Voting, Queue, …) →
   errors for the known-not-to, warnings for the unknown.
-- Block code is per event; a fresh device has none → `on <channel>` /
-  `when triggered` plus `ensureBlockWorkspace`.
+- Block code is per event; a fresh device has none. The Blocks tab lists "Edit an
+  existing block" cards and "Create a new block (+500 memory)" cards (Trigger:
+  "When triggered..."; Text: "When receiving on channel...", "On wire pulse...") →
+  `on <channel>` / `when triggered` plus `ensureBlockWorkspace`, which re-uses an
+  existing card before creating a new one.
 - Set Text exists only on Text devices; it runs when *that device's* block code
   fires → `text = ...` needs `blocks "Text" on <channel>`.
 - Variables start at 0, unknown properties read 0, DIVIDE keeps decimals,
@@ -247,7 +260,7 @@ proves the XOR example end to end this way: `00→0 01→1 10→1 11→0`
 | `button` / `trigger` | device re-opened; channel chip read back; then each option is set and read back |
 | `text` | content typed with real key events (synthetic `.value` writes do not persist in Gimkit), device re-opened, text read back |
 | `option` | label located, control driven, device re-opened, value read back (Yes/No ↔ true/false) |
-| `blocks` | the block code for the event exists (selected or created), statement count matches, no unsupported constructs, and the chain is reachable from the event hat — floating blocks are dead code and count as failure |
+| `blocks` | the block code for the event exists (selected or created), statement count matches, no unsupported constructs, every statement is in the one top-level chain (or under the hat, where an editor has one), no new floating blocks (dead code), and ≤ 75 pieces |
 
 Failures are retried (`retries`, default 2) before they are reported. Before the
 first configure-phase action the runner re-opens the first device it placed; if
@@ -256,8 +269,8 @@ the wrong devices.
 
 ### `gkc probe` — when the live editor disagrees
 
-Nothing in the block-code flow or option labels could be verified live while this
-was written, so every guess fails loudly. `gkc probe --at r0c0 [--on channel]`
+The block-code flow, option labels and block types were checked against the live
+editor on 2026-12-07 (see the README tables above); anything new still fails loudly. `gkc probe --at r0c0 [--on channel]`
 opens that device and writes `build-output/probe.json` with: every Blockly block
 type (inputs, fields, dropdown options, rendered text), the Blocks-tab texts (the
 block-code list / create button / event names) and the device panel's option

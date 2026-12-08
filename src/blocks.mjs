@@ -716,7 +716,10 @@ export function lintProgram(program, { propTypes = null } = {}) {
   visit(program.statements);
 
   const n = estimateBlockCount(program);
-  if (n > BLOCK_CAP) warnings.push(`Program needs ~${n} blocks; Gimkit refuses more than ${BLOCK_CAP} per block code — split it across triggers`);
+  // Live Gimkit (2026-12-07): the editor shows "78/75 pieces placed" and, on close,
+  // silently discards the whole edit (the previous saved version stays). The estimate
+  // matched the live counter exactly in every program measured, so this is an error.
+  if (n > BLOCK_CAP) errors.push(`Program needs ~${n} blocks; Gimkit allows ${BLOCK_CAP} per block code and silently discards the whole edit above that — split it across triggers`);
   return {
     errors,
     warnings,
@@ -791,6 +794,9 @@ export function estimateBlockCount(program) {
     if (k === "prop") return 2;
     if (LEAF.has(k)) return 1;
     if (k === "cmp") return 1 + countE(e[2]) + countE(e[3]);
+    // Live Gimkit: % is a - b * floor(a / b) (4 blocks + a and b twice); not x is x = false.
+    if (k === "%") return 4 + 2 * (countE(e[1]) + countE(e[2]));
+    if (k === "not") return 2 + countE(e[1]);
     return 1 + e.slice(1).reduce((n, c) => n + countE(c), 0);
   };
   let n = 0;
@@ -999,10 +1005,22 @@ function gkcBuild(program, opts) {
     if (k === "prop") return mkGetProp(e[1]);
     if (k === "var") return mkGetVar(e[1]);
     if (opMap[k]) return mkArith(opMap[k], buildExpr(e[1]), buildExpr(e[2]));
-    if (k === "%") { if (!need("modulo", "% (remainder)")) return buildExpr(e[1]); const b = newBlock(T.modulo); connectValue(b, ["DIVIDEND","dividend"], buildExpr(e[1])); connectValue(b, ["DIVISOR","divisor"], buildExpr(e[2])); return b; }
+    if (k === "%") {
+      if (T.modulo) { const b = newBlock(T.modulo); connectValue(b, ["DIVIDEND","dividend"], buildExpr(e[1])); connectValue(b, ["DIVISOR","divisor"], buildExpr(e[2])); return b; }
+      // Live Gimkit hides "remainder of" (math_modulo) and never runs a block code that
+      // contains it. a % b = a - b * floor(a / b) (sign of the divisor, like the simulator),
+      // built from toolbox blocks only; a and b are built twice.
+      if (!need("round", "% (needs Round down)")) return buildExpr(e[1]);
+      return buildExpr(["-", e[1], ["*", e[2], ["floor", ["/", e[1], e[2]]]]]);
+    }
     if (k === "cmp") { const b = newBlock(T.compare); setFieldMulti(b, ["OP","op"], cmpMap[e[1]] || "EQ"); connectValue(b, ["A","a"], buildExpr(e[2])); connectValue(b, ["B","b"], buildExpr(e[3])); return b; }
     if (k === "and" || k === "or") { if (!need("logicOp", k)) return buildExpr(e[1]); const b = newBlock(T.logicOp); setFieldMulti(b, ["OP","op"], k.toUpperCase()); connectValue(b, ["A","a"], buildExpr(e[1])); connectValue(b, ["B","b"], buildExpr(e[2])); return b; }
-    if (k === "not") { if (!need("negate", "not")) return buildExpr(e[1]); const b = newBlock(T.negate); connectValue(b, ["BOOL","bool"], buildExpr(e[1])); return b; }
+    if (k === "not") {
+      if (T.negate) { const b = newBlock(T.negate); connectValue(b, ["BOOL","bool"], buildExpr(e[1])); return b; }
+      // logic_negate is hidden in live Gimkit too: not x  →  x = false.
+      if (!need("bool", "not (needs true/false)")) return buildExpr(e[1]);
+      return buildExpr(["cmp", "==", e[1], ["bool", false]]);
+    }
     if (roundOps[k]) { if (!need("round", k + "()")) return buildExpr(e[1]); const b = newBlock(T.round); setFieldMulti(b, ["OP","op"], roundOps[k]); connectValue(b, ["NUM","num","value","VALUE"], buildExpr(e[1])); return b; }
     if (singleOps[k]) { if (!need("single", k + "()")) return buildExpr(e[1]); const b = newBlock(T.single); setFieldMulti(b, ["OP","op"], singleOps[k]); connectValue(b, ["NUM","num"], buildExpr(e[1])); return b; }
     if (k === "random") { if (!need("random", "random()")) return buildExpr(e[1]); const b = newBlock(T.random); connectValue(b, ["FROM","from"], buildExpr(e[1])); connectValue(b, ["TO","to"], buildExpr(e[2])); return b; }

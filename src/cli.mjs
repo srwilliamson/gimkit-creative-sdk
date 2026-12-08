@@ -226,7 +226,11 @@ async function main() {
   throw new Error(`Unknown command "${cmd}"`);
 }
 
-main().catch((err) => {
-  console.error(`FATAL: ${err.message}`);
-  process.exit(1);
-});
+main()
+  // Exit explicitly: an attached CDP connection (GKC_CDP_PORT) can keep Node alive
+  // after "Leaving Chrome open", so a finished run never returned to the shell.
+  .then(() => process.exit(process.exitCode ?? 0))
+  .catch((err) => {
+    console.error(`FATAL: ${err.message}`);
+    process.exit(1);
+  });
