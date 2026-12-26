@@ -7,7 +7,7 @@
  * case-insensitively by regex so the same code serves the dedicated `hidden` / `delay N`
  * syntax and the escape hatch `option "Device" "Label" = value`.
  */
-import { dismissDevicePanel } from "./editor-actions.mjs";
+import { dismissDevicePanel, waitUntil } from "./editor-actions.mjs";
 import { cfgLog } from "./configure-log.mjs";
 import { openDeviceForItem, openDeviceAt, clickAllOptionsTab, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
 
@@ -186,19 +186,43 @@ async function pickRadioOption(page, words) {
   }, words);
 }
 
+/** What the tagged control (the one locateOptionField found last) shows right now. */
+async function readTaggedOption(page) {
+  return page.evaluate(() => {
+    const el = document.querySelector("[data-gkc-option-field='1']");
+    if (!el) return "";
+    if (el.classList.contains("ant-select-auto-complete")) return (el.querySelector("input")?.value || "").trim();
+    const chip = el.querySelector?.(".ant-select-selection-item");
+    if (chip) return (chip.textContent || "").trim();
+    if (el.classList.contains("ant-switch") || el.getAttribute("role") === "switch") return el.classList.contains("ant-switch-checked") || el.getAttribute("aria-checked") === "true" ? "true" : "false";
+    const cb = el.tagName === "INPUT" && el.type === "checkbox" ? el : el.querySelector?.("input[type='checkbox']");
+    if (cb) return cb.checked ? "true" : "false";
+    const checked = el.querySelector?.(".ant-radio-button-wrapper-checked, .ant-radio-wrapper-checked, .ant-segmented-item-selected");
+    if (checked) return (checked.textContent || "").trim();
+    return (el.value ?? "").toString().trim();
+  });
+}
+
 /** Drive the tagged control to `value`. Returns the value read straight after. */
 async function driveOptionField(page, field, value) {
   const words = wantWords(value);
   if (field.kind === "select") {
     if (words.some((w) => w.toLowerCase() === String(field.current).toLowerCase())) return field.current;
     await page.mouse.click(field.x, field.y);
-    await page.waitForTimeout(450);
+    // Does the dropdown's own box read one of the wanted words?
+    const shows = async () => {
+      const now = String(await readTaggedOption(page)).toLowerCase();
+      return words.some((w) => w.toLowerCase() === now);
+    };
+    // (450 ms stood here, and 400 ms more inside pickDropdownOption: the first word is looked for that long.)
+    let wait = 850;
     let picked = false;
     for (const w of words) {
-      if (await pickDropdownOption(page, w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))) {
+      if (await pickDropdownOption(page, w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), { wait, picked: shows })) {
         picked = true;
         break;
       }
+      wait = 400;
     }
     if (!picked) {
       // Searchable select: type the value and confirm.
@@ -206,7 +230,8 @@ async function driveOptionField(page, field, value) {
       await page.waitForTimeout(300);
       await page.keyboard.press("Enter").catch(() => {});
     }
-    await page.waitForTimeout(300);
+    // (300 ms stood here.) Until the box reads the choice — the whole time when it does not.
+    await waitUntil(page, shows, { timeout: 300 });
     await page.keyboard.press("Escape").catch(() => {});
   } else if (field.kind === "autocomplete") {
     if (String(field.current).trim() !== String(value).trim()) {
@@ -246,19 +271,7 @@ async function driveOptionField(page, field, value) {
       await page.waitForTimeout(300);
     }
   }
-  return page.evaluate(() => {
-    const el = document.querySelector("[data-gkc-option-field='1']");
-    if (!el) return "";
-    if (el.classList.contains("ant-select-auto-complete")) return (el.querySelector("input")?.value || "").trim();
-    const chip = el.querySelector?.(".ant-select-selection-item");
-    if (chip) return (chip.textContent || "").trim();
-    if (el.classList.contains("ant-switch") || el.getAttribute("role") === "switch") return el.classList.contains("ant-switch-checked") || el.getAttribute("aria-checked") === "true" ? "true" : "false";
-    const cb = el.tagName === "INPUT" && el.type === "checkbox" ? el : el.querySelector?.("input[type='checkbox']");
-    if (cb) return cb.checked ? "true" : "false";
-    const checked = el.querySelector?.(".ant-radio-button-wrapper-checked, .ant-radio-wrapper-checked, .ant-segmented-item-selected");
-    if (checked) return (checked.textContent || "").trim();
-    return (el.value ?? "").toString().trim();
-  });
+  return readTaggedOption(page);
 }
 
 /**

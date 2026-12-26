@@ -38,6 +38,7 @@ import {
   readPropertyPanel,
   openDeviceForConfigure,
   otherPropertiesAnswer,
+  configurePropertyDevice,
   configureTextLabel,
   configureTriggerChannel,
   configureButtonChannel,
@@ -1816,6 +1817,319 @@ test("place on a spot that already has a device still sets its options (a re-run
   const f = await executeAction(failing, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
   assert.equal(f.ok, false);
   assert.match(f.detail, /^the device was already there, but option-Trigger Delay:option-not-persisted/);
+});
+
+// ------------------------------------------------------------------ dropdowns
+group("ui: a dropdown option is clicked when it is shown and holds still, not after a fixed time");
+
+/**
+ * A fake device at (400,300) whose one option is a dropdown ("Visible In-Game": Yes / No).
+ * A click on the box opens the list; the list "moves" for its first `moving` looks; a click
+ * on an option puts it into the box at once. The first Escape closes an open list, otherwise
+ * the panel (which is when Gimkit stores what the box shows).
+ */
+function selectPanelPage({ saved = "Yes", options = ["Yes", "No"], moving = 0 } = {}) {
+  const FIELD = { x: 1200, y: 300 };
+  const s = { open: false, list: false, saved, shown: saved, waits: [], keys: [], typed: [], picks: [], listLooks: 0, mark: {} };
+  const find = (re) => options.find((o) => re.test(o));
+  const optionLocator = (re) => {
+    const loc = {
+      first: () => loc,
+      filter: ({ hasText }) => optionLocator(hasText),
+      isVisible: async () => s.list && !!re && !!find(re),
+      async click() {
+        s.picks.push(find(re));
+        s.shown = find(re);
+        s.list = false;
+      },
+    };
+    return loc;
+  };
+  return {
+    state: s,
+    /** The pauses asked for between the first click that opened the list and the first `until` ("escape" or "type"). */
+    pausesUntil: (until) => s.waits.slice(s.mark.field, s.mark[until]),
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
+    locator: () => optionLocator(null),
+    getByRole: (role) => (role === "option" ? optionLocator(null) : { first() { return this; }, count: async () => 0 }),
+    mouse: {
+      async click(x, y) {
+        if (s.open && x === FIELD.x && y === FIELD.y) {
+          s.list = true;
+          s.listLooks = 0;
+          s.mark.field ??= s.waits.length;
+        } else if (!s.open && x === 400 && Math.abs(y - 300) <= 8) {
+          s.open = true;
+          s.shown = s.saved;
+        }
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key !== "Escape") return;
+        s.mark.escape ??= s.waits.length;
+        if (s.list) s.list = false;
+        else if (s.open) {
+          s.saved = s.shown;
+          s.open = false;
+        }
+      },
+      async type(text) {
+        s.mark.type ??= s.waits.length;
+        s.typed.push(text);
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return s.open; // the "All Options" tab
+      if (arg && typeof arg === "object" && "pattern" in arg) return s.open ? { ok: true, x: FIELD.x, y: FIELD.y, hx: 1150, hy: 280, kind: "select", current: s.shown, label: "Visible In-Game" } : { ok: false, reason: "no-sidebar" };
+      if (typeof arg === "string" && src.includes("Math.round")) {
+        // "Where does this option stand in the open list?"
+        if (!s.list || !find(new RegExp(`^${arg}$`, "i"))) return null;
+        s.listLooks += 1;
+        return s.listLooks <= moving ? `1100,${300 + s.listLooks},200,32` : "1100,340,200,32";
+      }
+      if (typeof arg === "string") return null; // the old fallback: a click by coordinates
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: s.open };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      if (src.includes("edit wire")) return s.open;
+      if (src.includes("ant-select-dropdown-hidden")) return s.list ? options : [];
+      if (src.includes("data-gkc-option-field='1'")) return s.open ? s.shown : "";
+      throw unexpectedScript(fn);
+    },
+  };
+}
+
+test("the option is clicked once its list holds still; the box is read instead of waiting after the click", async () => {
+  const page = selectPanelPage({ saved: "Yes" });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Visible In-Game", value: false });
+  assert.deepEqual([r.ok, r.read, r.kind], [true, "No", "select"]);
+  assert.deepEqual(page.state.picks, ["No"]);
+  assert.equal(page.state.saved, "No");
+  // From opening the list to the Escape: 450 + 400 before the click, 400 + 300 after it — now one
+  // 50 ms pause between two looks at the list, and none once the box reads "No".
+  assert.deepEqual(page.pausesUntil("escape"), [50]);
+});
+
+test("a list that is still opening is not clicked into; one that never shows the word gets all the time it had", async () => {
+  const opening = selectPanelPage({ saved: "Yes", moving: 3 });
+  assert.equal((await setDeviceOption(opening, device("trigger"), { label: "Visible In-Game", value: false })).ok, true);
+  assert.deepEqual(opening.pausesUntil("escape"), [50, 50, 50, 50], "looked at until two looks in a row agree");
+
+  // "Maybe" is not in the list: the wait is the old 450 + 400 ms, then the value is typed as before.
+  const missing = selectPanelPage({ saved: "Yes" });
+  const r = await setDeviceOption(missing, device("trigger"), { label: "Visible In-Game", value: "Maybe" });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'option-not-persisted: after reopening it shows "Yes" (wanted "Maybe")');
+  assert.equal(sum(missing.pausesUntil("type")), 850, "the fixed 450 ms and 400 ms it replaces");
+  assert.deepEqual(missing.state.typed.slice(0, 1), ["Maybe"]);
+});
+
+test("a word that is not in the list costs what it cost before; the next word is tried", async () => {
+  // false is tried as No, False, Off, …: this list says "False".
+  const page = selectPanelPage({ saved: "True", options: ["True", "False"] });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Active On Game Start", value: false });
+  assert.deepEqual([r.ok, r.read], [true, "False"]);
+  const pauses = page.pausesUntil("escape");
+  assert.equal(sum(pauses.slice(0, -1)), 850, '"No" is not there: its whole time passes');
+  assert.equal(pauses.at(-1), 50, '"False" is: two looks');
+});
+
+// ------------------------------------------------------------------ the property command, start to end
+group("ui: the property command on a scripted Property panel");
+
+/**
+ * A fake Property at (400,300) with the panel the driver works on: a name box, a type
+ * dropdown, a default (a box for Number and Text, a dropdown for True/False) and a scope
+ * dropdown. It follows the rules measured live:
+ *   - a name put into its box is only KEPT once a real key was pressed in the panel and the
+ *     box that got it was left (Tab, or a click on a label);
+ *   - a new type rebuilds the default (Number shows 0, Text an empty box, True/False "False");
+ *   - what the panel shows is stored when the panel closes.
+ */
+function propertyPanelPage({ saved = { name: "", type: "Text", value: "", scope: "global" } } = {}) {
+  const LABEL = { x: 1130, y: 120 };
+  const OPTIONS = { type: ["Number", "Text", "True/False"], scope: ["global", "team", "player"], value: ["True", "False"] };
+  const s = { open: false, saved: { ...saved }, shown: { ...saved }, list: null, focus: null, realKey: false, kept: false, opens: 0, waits: [], keys: [], typed: [], picks: [] };
+  const isBool = () => s.shown.type === "True/False";
+  // The dropdowns of the panel, top to bottom, each under its heading.
+  const selects = () => [["Property Name", "name"], ["Property Type", "type"], ...(s.shown.type === "Number" ? [] : [["Default Value", "value"]]), ["Property Scope", "scope"]];
+  const leaveBox = () => {
+    if (s.focus && s.realKey) s.kept = true;
+    s.focus = null;
+  };
+  const close = () => {
+    if (!s.open) return;
+    s.saved = { ...s.shown, name: s.kept ? s.shown.name : s.saved.name };
+    s.open = false;
+    s.list = null;
+    s.focus = null;
+  };
+  const optionLocator = (re) => {
+    const found = () => (s.list && re ? (OPTIONS[s.list] || []).find((o) => re.test(o)) : undefined);
+    const loc = {
+      first: () => loc,
+      filter: ({ hasText }) => optionLocator(hasText),
+      isVisible: async () => found() !== undefined,
+      async click() {
+        const option = found();
+        s.picks.push(`${s.list}=${option}`);
+        if (s.list === "type" && option !== s.shown.type) s.shown.value = option === "Number" ? "0" : option === "Text" ? "" : "False";
+        s.shown[s.list] = option;
+        s.list = null;
+      },
+    };
+    return loc;
+  };
+  const box = (which) => ({
+    async click() {
+      leaveBox();
+      s.focus = which;
+    },
+    async fill(text) {
+      s.shown[which] = text; // put there without a key press
+    },
+  });
+  const selectAt = (i) => ({
+    locator: (sel) =>
+      sel === ".ant-select-selector"
+        ? { click: async () => void (s.list = selects()[i][1]) }
+        : { textContent: async () => (i < selects().length && selects()[i][1] !== "name" ? s.shown[selects()[i][1]] : "") },
+  });
+  const panel = {
+    locator(sel) {
+      if (sel === ".ant-select") return { count: async () => selects().length, nth: selectAt };
+      if (sel === "[data-gkc-name-input='1']") return box("name");
+      if (sel === "[data-gkc-default-input='1']") return box("value");
+      throw new Error(`fake Property panel: no ${sel}`);
+    },
+    // Playwright calls the function with (panel element, argument): here, "which dropdown is under this heading".
+    evaluate: async (fn, headingSource) => selects().findIndex(([heading]) => new RegExp(headingSource, "i").test(heading)),
+  };
+  return {
+    state: s,
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
+    locator: (sel) => (sel === '[data-gkc-device-panel="1"]' ? panel : optionLocator(null)),
+    getByRole: (role) => (role === "option" ? optionLocator(null) : { first() { return this; }, count: async () => 0 }),
+    mouse: {
+      async click(x, y) {
+        if (s.open && x === LABEL.x && y === LABEL.y) leaveBox();
+        else if (!s.open && x === 400 && Math.abs(y - 300) <= 8) {
+          s.open = true;
+          s.opens += 1;
+          s.shown = { ...s.saved };
+          s.realKey = s.kept = false;
+        }
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key === "Escape") return s.list ? void (s.list = null) : close();
+        if (key === "Tab") return leaveBox();
+        if (!s.focus) return;
+        if (key === "Delete") s.shown[s.focus] = "";
+        if (key === "Backspace") s.shown[s.focus] = s.shown[s.focus].slice(0, -1);
+        if (key === "Delete" || key === "Backspace") s.realKey = true;
+      },
+      async type(text) {
+        s.typed.push(text);
+        if (!s.focus) return;
+        s.shown[s.focus] += text;
+        s.realKey = true;
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return false; // a Property panel has no "All Options" tab
+      if (typeof arg === "string" && src.includes("Math.round")) return s.list && (OPTIONS[s.list] || []).some((o) => new RegExp(`^${arg}$`, "i").test(o)) ? "1100,340,200,32" : null;
+      if (typeof arg === "string") return null; // the old fallback: a click by coordinates
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: s.open };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      if (src.includes("data-gkc-device-panel]")) return s.open ? { found: true, x: 1100, y: 80, w: 360, h: 640 } : { found: false };
+      if (src.includes("data-gkc-name-input")) {
+        if (!s.open) return { ok: false };
+        return { ok: true, hasName: true, hasDefault: !isBool(), name: s.shown.name, type: s.shown.type, value: isBool() ? "" : s.shown.value, scope: s.shown.scope };
+      }
+      if (src.includes("slice(0, 2500)")) return s.open; // "is a Property panel open"
+      if (src.includes('querySelectorAll("h5")') && src.includes("0.45")) return s.open ? PANELS.Property : [];
+      if (src.includes("^property name$")) return s.open ? LABEL : null; // where the "Property Name" label is
+      if (src.includes("ant-select-dropdown-hidden")) return s.list ? OPTIONS[s.list] : [];
+      throw unexpectedScript(fn);
+    },
+  };
+}
+const setProperty = (page, name, value, options) => quietly(() => configurePropertyDevice(page, propertyItem(name), value, options));
+
+test("a fresh Property becomes a named Number property, and is read back from a reopened panel", async () => {
+  const page = propertyPanelPage();
+  const r = await setProperty(page, "score", 3, { propertyType: "Number", scope: "global" });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(page.state.saved, { name: "score", type: "Number", value: "3", scope: "global" });
+  assert.equal(page.state.opens, 2, "once to write, once to check");
+  assert.deepEqual(page.state.picks, ["type=Number"], "the scope was global already: its dropdown is not touched");
+  assert.deepEqual(page.state.typed, ["3"]);
+});
+
+test("the pause for the rebuilt default box follows a type that was changed, not one that was only read", async () => {
+  const fresh = propertyPanelPage();
+  await setProperty(fresh, "score", 3, { propertyType: "Number", scope: "global" });
+  assert.ok(fresh.state.waits.includes(500), "Text became Number: the panel gets its 500 ms to rebuild the default box");
+  assert.ok(!fresh.state.waits.includes(650) && !fresh.state.waits.includes(600), "no fixed wait for the list to open or for the type to read back: both are looked at");
+
+  // The same property again with another default: type and scope are right, only the default is typed.
+  const again = propertyPanelPage({ saved: { name: "score", type: "Number", value: "3", scope: "global" } });
+  const r = await setProperty(again, "score", 5, { propertyType: "Number", scope: "global" });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(again.state.picks, []);
+  assert.ok(!again.state.waits.includes(500), "nothing was rebuilt, so nothing is waited for (it was: 500 ms, and 300 ms after the scope)");
+  assert.equal(again.state.saved.value, "5");
+
+  const scoped = propertyPanelPage({ saved: { name: "score", type: "Number", value: "3", scope: "global" } });
+  assert.equal((await setProperty(scoped, "score", 3, { propertyType: "Number", scope: "player" })).ok, true);
+  assert.deepEqual(scoped.state.picks, ["scope=player"]);
+  assert.equal(scoped.state.saved.scope, "player");
+});
+
+test("a default that is there already is still typed for real: without that key press the name is not kept", async () => {
+  // A fresh Property made a Number shows 0, and 0 is what is wanted.
+  const page = propertyPanelPage();
+  const r = await setProperty(page, "lives", 0, { propertyType: "Number", scope: "global" });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(page.state.typed, ["0"], "typed although the box already read 0");
+  assert.equal(page.state.saved.name, "lives", "and so Gimkit kept the name");
+});
+
+test("a Property that already is exactly as asked is left alone: one open, nothing typed or picked", async () => {
+  const page = propertyPanelPage({ saved: { name: "score", type: "Number", value: "3", scope: "global" } });
+  const r = await setProperty(page, "score", 3, { propertyType: "Number", scope: "global" });
+  assert.deepEqual([r.ok, r.unchanged], [true, true]);
+  assert.deepEqual([page.state.opens, page.state.typed.length, page.state.picks.length], [1, 0, 0]);
+});
+
+test("a True/False property: its default is picked from its own dropdown, and the name is kept by retyping its last letter", async () => {
+  const page = propertyPanelPage();
+  const r = await setProperty(page, "open", true, { propertyType: "True/False", scope: "global" });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(page.state.picks, ["type=True/False", "value=True"]);
+  assert.deepEqual(page.state.saved, { name: "open", type: "True/False", value: "True", scope: "global" });
+  assert.deepEqual(page.state.typed, ["n"], "the last letter of the name, typed for real");
+});
+
+test("a name Gimkit did not keep is a failure, found by the reopened panel", async () => {
+  const page = propertyPanelPage();
+  // Key presses that do not reach the panel: the name is put into its box, but no real key follows.
+  const press = page.keyboard.press;
+  page.keyboard.type = async (text) => void page.state.typed.push(text);
+  page.keyboard.press = async (key) => (key === "Delete" || key === "Backspace" ? undefined : press(key));
+  const r = await setProperty(page, "score", 0, { propertyType: "Number", scope: "global" });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /after reopening, the name is "" \(wanted "score"\)/);
 });
 
 // ------------------------------------------------------------------ fewer looks at the page

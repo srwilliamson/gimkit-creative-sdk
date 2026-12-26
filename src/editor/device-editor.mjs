@@ -5,6 +5,7 @@ import {
   clickAt,
   dismissDevicePanel,
   reactFindClick,
+  waitUntil,
 } from "./editor-actions.mjs";
 import { log, getViewport } from "./config.mjs";
 import { cfgLog, cfgLogPanel, cfgLogProbe, cfgLogSummary, probeConfigureUi } from "./configure-log.mjs";
@@ -315,8 +316,50 @@ async function fillLabeledInput(page, panel, labelText, value) {
   return false;
 }
 
-async function pickDropdownOption(page, optionText) {
-  await page.waitForTimeout(400);
+/**
+ * Where the option called `optionText` (a regex source, matched whole and without regard to
+ * capitals) stands in an open dropdown list: "left,top,width,height" — or null while no such
+ * option is shown.
+ */
+async function dropdownOptionPlace(page, optionText) {
+  return page
+    .evaluate((source) => {
+      const re = new RegExp("^" + source + "$", "i");
+      const lists = ".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option, .ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, [role='listbox'] [role='option'], [role='option']";
+      for (const item of document.querySelectorAll(lists)) {
+        if (!re.test((item.textContent || "").replace(/\s+/g, " ").trim())) continue;
+        const r = item.getBoundingClientRect();
+        if (r.width < 8 || r.height < 6) continue; // a hidden copy for screen readers
+        return [r.left, r.top, r.width, r.height].map((n) => Math.round(n)).join(",");
+      }
+      return null;
+    }, optionText)
+    .catch(() => null);
+}
+
+/**
+ * Click the option `optionText` (a regex source) of the dropdown that has just been opened.
+ *
+ *   wait    how long the option may take to appear, in ms. A fixed pause of this length used to
+ *           stand here (400 ms, plus what each caller slept before calling). Now the driver goes
+ *           on as soon as the option is shown at the same place on two looks in a row — the list
+ *           has finished opening — and a list that never shows it gets the whole time, as before.
+ *   picked  optional: an async test that the choice has arrived (the dropdown's own box reads it).
+ *           With it the 400 ms after the click end as soon as the test holds.
+ */
+async function pickDropdownOption(page, optionText, { wait = 400, picked = null } = {}) {
+  let place = null;
+  await waitUntil(
+    page,
+    async () => {
+      const now = await dropdownOptionPlace(page, optionText);
+      const steady = now !== null && now === place;
+      place = now;
+      return steady;
+    },
+    { timeout: wait },
+  );
+  const afterClick = () => (picked ? waitUntil(page, picked, { timeout: 400 }) : page.waitForTimeout(400));
   const re = new RegExp(`^${optionText}$`, "i");
 
   const scan = await page.evaluate(() => {
@@ -346,7 +389,7 @@ async function pickDropdownOption(page, optionText) {
       const target = loc.first();
       if (await target.isVisible({ timeout: 1200 }).catch(() => false)) {
         await target.click({ force: true, timeout: 2500 });
-        await page.waitForTimeout(400);
+        await afterClick();
         cfgLog(`  picked "${optionText}" via Playwright`);
         return true;
       }
@@ -356,7 +399,7 @@ async function pickDropdownOption(page, optionText) {
   }
 
   cfgLog(`  dropdown miss for "${optionText}" — coordinate click`);
-  const picked = await page.evaluate((opt) => {
+  const at = await page.evaluate((opt) => {
     const want = opt.toLowerCase();
     for (const item of document.querySelectorAll(".ant-select-item-option, [role='option']")) {
       const t = (item.textContent || "").replace(/\s+/g, " ").trim();
@@ -368,10 +411,10 @@ async function pickDropdownOption(page, optionText) {
     return null;
   }, optionText);
 
-  if (picked) {
-    await page.mouse.click(picked.x, picked.y);
-    await page.waitForTimeout(400);
-    cfgLog(`  clicked "${optionText}" at (${Math.round(picked.x)},${Math.round(picked.y)})`);
+  if (at) {
+    await page.mouse.click(at.x, at.y);
+    await afterClick();
+    cfgLog(`  clicked "${optionText}" at (${Math.round(at.x)},${Math.round(at.y)})`);
     return true;
   }
   return false;
@@ -412,10 +455,12 @@ async function setLabeledSelect(page, panel, labelText, optionText, idxOverride 
     return false;
   }
   cfgLog(`  [${labelText}] opened dropdown`);
-  await page.waitForTimeout(650);
+  const shows = async () => new RegExp(`^${optionText}$`, "i").test((await readCurrent()) || "");
 
-  if (await pickDropdownOption(page, optionText)) {
-    await page.waitForTimeout(400);
+  // (650 ms stood here, and 400 ms more inside pickDropdownOption: it now looks for the option for that long.)
+  if (await pickDropdownOption(page, optionText, { wait: 1050, picked: shows })) {
+    // (400 ms stood here.) Until the dropdown's own box reads the choice.
+    await waitUntil(page, shows, { timeout: 400 });
     const after = await readCurrent();
     const ok = new RegExp(`^${optionText}$`, "i").test(after);
     cfgLog(`  [${labelText}] after pick="${after}" ok=${ok}`);
@@ -743,26 +788,37 @@ export async function openDeviceForItem(page, item) {
 
 const typeMatches = (got, want) => new RegExp(`^${String(want).replace(/[/]/g, "\\/")}$`, "i").test(String(got || "").trim());
 
+/**
+ * Make the open Property's type `wantType`. Resolves to { ok, touched } — `touched`: its
+ * dropdown was used (so the panel may be rebuilding the Default Value box for the new type).
+ */
 async function ensurePropertyType(page, wantType = "Number") {
   const panel = await getDevicePanel(page);
   if (!panel) {
     log("  WARN: device panel not found for type change");
-    return false;
+    return { ok: false, touched: false };
   }
 
   let state = await readPropertyPanel(page);
-  if (typeMatches(state.type, wantType)) return true;
+  if (typeMatches(state.type, wantType)) return { ok: true, touched: false };
 
   log(`  Setting Property Type -> ${wantType}`);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await setLabeledSelect(page, panel, "Property Type", wantType);
-    await page.waitForTimeout(600);
-    state = await readPropertyPanel(page);
-    if (typeMatches(state.type, wantType)) return true;
+    // (600 ms stood here.) Until the panel reads the new type — the whole time when it does not.
+    await waitUntil(
+      page,
+      async () => {
+        state = await readPropertyPanel(page);
+        return typeMatches(state.type, wantType);
+      },
+      { timeout: 600 },
+    );
+    if (typeMatches(state.type, wantType)) return { ok: true, touched: true };
   }
 
   log(`  WARN: Property Type still "${state.type || "?"}" after retries (wanted ${wantType})`);
-  return false;
+  return { ok: false, touched: true };
 }
 
 /**
@@ -807,15 +863,16 @@ async function readScope(panel) {
   return ((await panel.locator(".ant-select").nth(idx).locator(".ant-select-selection-item").textContent({ timeout: FIELD_MS }).catch(() => "")) || "").trim();
 }
 
+/** Make the open Property's scope `wantScope`. Resolves to { ok, touched } — `touched`: its dropdown was used. */
 async function ensurePropertyScope(page, wantScope = "global") {
   const panel = await getDevicePanel(page);
-  if (!panel) return false;
-  if (typeMatches(await readScope(panel), wantScope)) return true;
+  if (!panel) return { ok: false, touched: false };
+  if (typeMatches(await readScope(panel), wantScope)) return { ok: true, touched: false };
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (await setLabeledSelect(page, panel, "Property Scope", wantScope, await scopeSelectIndex(panel))) return true;
+    if (await setLabeledSelect(page, panel, "Property Scope", wantScope, await scopeSelectIndex(panel))) return { ok: true, touched: true };
     await page.waitForTimeout(400);
   }
-  return false;
+  return { ok: false, touched: true };
 }
 
 /** Does the panel's current default match the requested one, honouring the property type? */
@@ -902,8 +959,9 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
     return { nameOk: true, valOk: true, typeOk: true, scopeOk: true, panel: before, unchanged: true };
   }
 
-  await ensurePropertyType(page, propertyType);
-  await page.waitForTimeout(500);
+  // The pause lets the panel rebuild its Default Value box for a new type (no page test can
+  // tell the old box from the new one). A type that was right already rebuilds nothing.
+  if ((await ensurePropertyType(page, propertyType)).touched) await page.waitForTimeout(500);
   panel = await getDevicePanel(page, { silent: true });
   if (!panel) {
     cfgLog("FAIL: panel lost after type change");
@@ -916,8 +974,8 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
     cfgLog(`  [Default Value] after ${propertyType} type GKC shows "${autoDefault || "0"}"`);
   }
 
-  await ensurePropertyScope(page, scope);
-  await page.waitForTimeout(300);
+  // Likewise: the pause follows a scope that was changed, not one that was only read.
+  if ((await ensurePropertyScope(page, scope)).touched) await page.waitForTimeout(300);
   panel = await getDevicePanel(page, { silent: true });
 
   await fillLabeledInput(page, panel, "Property Name", name);
@@ -975,11 +1033,15 @@ async function setBooleanDefault(page, panel, value) {
   const current = await readBooleanDefault(page, panel);
   if (defaultMatches("True/False", want, current)) return true;
   await sel.locator(".ant-select-selector").click({ force: true, timeout: 3000 }).catch(() => {});
-  await page.waitForTimeout(500);
+  const shows = async () => defaultMatches("True/False", want, await readBooleanDefault(page, panel));
+  // (500 ms stood here, and 400 ms more inside pickDropdownOption: the first word is looked for that long.)
+  let wait = 900;
   for (const opt of want === "true" ? ["True", "true", "Yes"] : ["False", "false", "No"]) {
-    if (await pickDropdownOption(page, opt)) break;
+    if (await pickDropdownOption(page, opt, { wait, picked: shows })) break;
+    wait = 400;
   }
-  await page.waitForTimeout(300);
+  // (300 ms stood here.) Until the dropdown's own box reads the choice.
+  await waitUntil(page, shows, { timeout: 300 });
   const after = await readBooleanDefault(page, panel);
   const ok = defaultMatches("True/False", want, after);
   cfgLog(`  [Default Value] boolean want=${want} readBack="${after}" ok=${ok}`);
