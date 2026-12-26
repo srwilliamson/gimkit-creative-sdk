@@ -79,6 +79,7 @@ import { resolveBlockEvent, resolveWireEnds, optionOrder, LITERAL_OPTION_TYPES, 
 import { POSITION_TOLERANCE, NAME_LIMIT, terrainIncomplete } from "./direct/actions.mjs";
 import { FakeBridge } from "./direct/fake.mjs";
 import { Layout } from "./layout.mjs";
+import { declaredPropTypes, resolvePropTypes } from "./proptypes.mjs";
 
 /** Block steps and deliveries one outside event may set off before it is called a loop. */
 const MAX_STEPS = 10000;
@@ -358,9 +359,9 @@ export class GkcSim {
 
   // ---------------------------------------------------------------- building the map
   load(actions) {
-    // Property types written anywhere in the script type the block code, as they do in a real run.
-    this.scriptPropTypes = new Map();
-    for (const a of actions) if (a && a.kind === "property" && a.name) this.scriptPropTypes.set(a.name, a.propertyType || "Number");
+    // Property types said anywhere in the script type the block code, as they do in a real run
+    // (src/proptypes.mjs): the types the map has when the script is done, whichever line says them.
+    this.buildTypes = resolvePropTypes(declaredPropTypes(actions.filter((a) => a && typeof a === "object")));
     for (const a of actions) {
       if (!a || typeof a !== "object" || !LOADERS[a.kind]) continue;
       if (a.kind === "layout") this.loadLayout(a);
@@ -729,12 +730,12 @@ export class GkcSim {
     this.remember(a.name, d);
   }
 
-  /** Property types for typing block code: the Property devices so far, overridden by what the script declares. */
+  /**
+   * Property types for typing block code: what the script says, taken as a whole — the same for
+   * every block code, wherever it stands, and the same when it is built as when it is played.
+   */
   propTypes() {
-    const types = new Map();
-    for (const d of this.devices) if (d.type === "property" && d.options.propertyName) types.set(d.options.propertyName, TYPE_NAME[d.options.valueType] || "Number");
-    for (const [k, v] of this.scriptPropTypes) types.set(k, v);
-    return types;
+    return this.buildTypes || new Map();
   }
 
   /**

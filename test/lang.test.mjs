@@ -1974,9 +1974,12 @@ test("the block count takes property types when they are given", () => {
 test("a property declared further down the script counts too, as it does when the script is built", () => {
   const body = `${times(36, "  set A = 1")}\n  set B = number({p})`;
   assert.doesNotThrow(() => parseScript(`place trigger "T" at r0c0\nblocks "T" {\n${body}\n}\nproperty p = 0`));
-  // a Text property does not make the program shorter; with no declaration nothing is known
+  // a Text property does not make the program shorter
   assert.match(scriptError(`place trigger "T" at r0c0\nblocks "T" {\n${body}\n}\nproperty p = "5"`), /^Line 2: blocks "T": Program needs 77 blocks/);
-  assert.match(scriptError(`place trigger "T" at r0c0\nblocks "T" {\n${body}\n}`), /^Line 2: blocks "T": Program needs 77 blocks/);
+  // With no declaration in the script the property may be one the map holds — as a Number, the
+  // program fits. That is not for the parser to refuse: the check counts again with the map's
+  // properties (test/proptypes.test.mjs).
+  assert.doesNotThrow(() => parseScript(`place trigger "T" at r0c0\nblocks "T" {\n${body}\n}`));
 });
 
 // ================================================================ blocks: messages in the person's own words

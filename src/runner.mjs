@@ -25,6 +25,7 @@ import { parseScript } from "./commands.mjs";
 import { parseProgram, lintProgram, retypeProgram, BLOCK_CAP } from "./blocks.mjs";
 import { findDevice, suggestDevices, requireOption, coerceOptionValue, defaultOptions, deviceBlocked, deviceMemory, deviceMax, loadCatalog, channelDirection, findTerrain, suggestTerrains } from "./catalog.mjs";
 import { DirectRun, executeDirect, DIRECT_KINDS, terrainIncomplete, unknownCommand } from "./direct/actions.mjs";
+import { newPropTypeState, stepPropTypes, declaredPropTypes, resolvePropTypes, copyPropTypeState } from "./proptypes.mjs";
 import { resolveBlockEvent, resolveWireEnds, optionOrder, LITERAL_OPTION_TYPES, TILE_SIZE, TERRAIN_LAYERS } from "./direct/editor.mjs";
 
 const POSITIONAL = ["place", "property", "button", "trigger", "text", "blocks", "read", "option"];
@@ -95,7 +96,8 @@ export class GkcRunner {
     this.results = [];
     this.warnings = [];
     this.printReads = false; // set by the command line: with no progress lines, still print what a read command found
-    this.sessionPropTypes = new Map(); // property name → type, from the property commands run one at a time
+    // What the commands that ran said about property types (src/proptypes.mjs); one state with the driver's.
+    this.propState = this.direct ? this.direct.propState : newPropTypeState();
     this.failedPositions = new Set(); // "x,y" of devices whose placement failed
     this.failedNames = new Set(); // names (lower) of devices whose placement failed
     this.viewport = null;
@@ -267,9 +269,15 @@ export class GkcRunner {
     const propTypes = new Map(); // exact name → "Number" | "Text" | "True/False"
     // One command at a time: the properties this session has set up, and those on the map, are known.
     if (single) {
-      for (const [k, t] of this.sessionPropTypes) propTypes.set(k, t);
+      for (const [k, t] of resolvePropTypes(this.propState)) propTypes.set(k, t);
       if (this.direct) for (const [k, t] of await this.direct.knownPropTypes().catch(() => new Map())) if (!propTypes.has(k)) propTypes.set(k, t);
     }
+    // The types block code is built with (src/proptypes.mjs): what this script says — in command
+    // order, whatever way it says it — over what the map's own properties are. One command at a
+    // time, the commands that ran before count as the script so far.
+    const onMap = this.direct ? await this.direct.mapProperties().catch(() => null) : null;
+    const typeState = declaredPropTypes(actions, { devices: onMap ? onMap.devices : null, from: single ? copyPropTypeState(this.propState) : null });
+    const buildTypes = resolvePropTypes(typeState, onMap ? onMap.types : null);
     const propNamesLower = new Map(); // lower → exact
     const transmitted = new Map(); // channel → [where]
     const received = new Map(); // channel → [where]
@@ -763,7 +771,7 @@ export class GkcRunner {
       if (a.kind === "blocks") {
         let prog;
         try {
-          prog = retypeProgram(parseProgram(a.ast || a.program), propTypes);
+          prog = retypeProgram(parseProgram(a.ast || a.program, { lint: false }), buildTypes);
         } catch (err) {
           errors.push(`${tag(a)}blocks "${a.name}": ${err.message}`);
           continue;
@@ -771,7 +779,7 @@ export class GkcRunner {
         const devType = placed.get((a.name || "").toLowerCase())?.type;
         const spec = devType ? findDevice(devType) : null;
         raw.ast = prog; // typed AST (text-property `+` → join) is what the executor builds
-        raw.propTypes = propTypes;
+        raw.propTypes = buildTypes;
         if (spec) raw.deviceType = spec.name;
         // Appended code shares the variables of the code before it: when that code is in this script,
         // what it sets counts as set; otherwise an unset read is only a warning.
@@ -789,7 +797,7 @@ export class GkcRunner {
         }
         const codeKey = `${String(a.name || "").toLowerCase()}|${eventOf}`;
         const appended = a.clear === false;
-        const lint = lintProgram(prog, { propTypes, device: spec ? spec.id : null, appended, known: appended ? varsOn.get(codeKey) : null });
+        const lint = lintProgram(prog, { propTypes: buildTypes, device: spec ? spec.id : null, appended, known: appended ? varsOn.get(codeKey) : null });
         varsOn.set(codeKey, lint.varsSet);
         // Appending adds to what the script already put in that block code: the total has to fit.
         const before = appended ? blocksOn.get(codeKey) || 0 : 0;
@@ -887,8 +895,8 @@ export class GkcRunner {
       }
     }
     if (single) warnings = warnings.filter((w) => !/was not placed by this script|nothing in this script|is placed but never configured|no "property .* exists in this script/.test(w));
-    // (propTypes rides along unlisted: run() hands it to the driver once the run goes ahead.)
-    return Object.defineProperty({ errors, warnings, memory }, "propTypes", { value: propTypes, enumerable: false });
+    // (The types ride along unlisted, for callers that count blocks themselves; each blocks action carries them too.)
+    return Object.defineProperty({ errors, warnings, memory }, "propTypes", { value: buildTypes, enumerable: false });
   }
 
   /**
@@ -902,7 +910,6 @@ export class GkcRunner {
     if (action.kind !== "place" && this.namesOf(action).some((n) => this.failedNames.has(n))) return this.runOne(action);
     const v = await this.validate([action], { single: true });
     if (v.errors.length) return this.fail(action, v.errors.join("; "));
-    if (action.kind === "property" && typeof action.name === "string") this.sessionPropTypes.set(action.name, action.propertyType || "Number");
     for (const w of v.warnings) {
       this.warnings.push(w);
       if (this.verbose) log(`  ! ${w}`);
@@ -1022,6 +1029,9 @@ export class GkcRunner {
     }
     const r = { ok: !!last?.ok, action: a, ...rest, ms: Date.now() - t0, attempts: used };
     this.results.push(r);
+    // What this command said about a property's type counts for the commands after it (the driver does the
+    // same for its own state, which is this one; saying it twice changes nothing).
+    if (r.ok) stepPropTypes(this.propState, a);
     if (r.ok && this.verbose) log(`  ✓ ${a.kind} ok${r.detail ? ` (${r.detail})` : ""} [${r.ms < 1000 ? `${r.ms}ms` : `${(r.ms / 1000).toFixed(1)}s`}${used > 1 ? `, ${used} attempts` : ""}]`);
     // What a read found is the point of the command: show it.
     if (r.ok && Array.isArray(r.lines)) {
@@ -1107,8 +1117,8 @@ export class GkcRunner {
         log(`Validation failed with ${blocking.length} problem(s) — nothing was executed. Fix them or run with force.`);
         return this.report();
       }
-      // The run goes ahead: block code is typed with the map's own properties plus everything the script declares.
-      if (this.direct) for (const [k, t] of v.propTypes) this.direct.propTypes.set(k, t);
+      // The run goes ahead. (Each blocks action now carries the types the check found for it:
+      // the map's own properties and everything the script says, wherever in the script.)
     }
     const live = !this.dryRun;
     const sentBefore = this.editor ? this.editor.sent : 0; // messages sent so far: a run that sends nothing needs no save

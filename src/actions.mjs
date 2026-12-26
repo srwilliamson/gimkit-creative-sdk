@@ -197,7 +197,7 @@ const stepsFor = {
       `Click "Blocks" tab → list of block codes`,
       describeEvent(uiBlockEvent(a).event),
       a.clear !== false ? `Remove the existing blocks` : `Keep existing blocks; new chain goes after them`,
-      `Compile the program offline to Gimkit's block JSON (${prog.statements.length} statements → ${estimateBlockCount(prog)} blocks)`,
+      `Compile the program offline to Gimkit's block JSON (${prog.statements.length} statements → ${estimateBlockCount(prog, a.propTypes instanceof Map ? a.propTypes : null)} blocks)`,
       `Load those blocks into the open workspace`,
       `Escape to close (Gimkit autosaves the workspace)`,
       ...formatProgram(prog).split("\n").map((l) => `    | ${l}`),

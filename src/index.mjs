@@ -27,6 +27,7 @@ import { GkcSim, simulate } from "./simulate.mjs";
 import { probeEditor } from "./probe.mjs";
 import { DirectEditor, DirectError } from "./direct/editor.mjs";
 import { FakeBridge } from "./direct/fake.mjs";
+import { resolvePropTypes } from "./proptypes.mjs";
 import { loadCatalog, allDevices, findDevice, suggestDevices, describeOption, findOptions } from "./catalog.mjs";
 
 /** "direct" or "ui", however it is capitalised; anything else is a mistake worth saying. */
@@ -329,12 +330,8 @@ export class GkcMap {
   }
   /** The types of the properties this session set up one at a time, and of those on the map (for counting blocks). */
   async knownPropTypes() {
-    const types = new Map(this.runner.sessionPropTypes || []);
-    if (this.runner.direct) {
-      const onMap = await this.runner.direct.knownPropTypes().catch(() => new Map());
-      for (const [name, type] of onMap) if (!types.has(name)) types.set(name, type);
-    }
-    return types;
+    const onMap = this.runner.direct ? await this.runner.direct.mapProperties().catch(() => null) : null;
+    return resolvePropTypes(this.runner.propState, onMap ? onMap.types : null);
   }
   /** Run a JSON map spec (an object, or its JSON text). */
   async runSpec(spec, opts) {

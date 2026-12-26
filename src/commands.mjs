@@ -48,6 +48,7 @@
 import { normalizeDeviceType, DEVICE_TYPES } from "./actions.mjs";
 import { parseProgram, lintProgram, PROP_REF_RE, PROP_REF_INNER } from "./blocks.mjs";
 import { norm } from "./catalog.mjs";
+import { declaredPropTypes, resolvePropTypes } from "./proptypes.mjs";
 
 const NAME = `"[^"]+"|'[^']+'|[A-Za-z0-9_\\-.=]+`;
 /** A position written as numbers: r2c1 (layout grid), 400,300 (screen) or world 16000,16000 (map). */
@@ -944,7 +945,14 @@ export function parseCommand(command, options = null) {
     // The property types only count blocks here; whether they fit is judged by the runner,
     // which checks every block code again with the devices it knows.
     const lint = lintProgram(ast, { appended, countTypes: propTypes });
-    if (lint.errors.length) throw blocksError(lint.errors.map((message, i) => ({ line: lint.errorLines[i], message })));
+    if (lint.errors.length) {
+      // Too many blocks, and the program reads a property whose type this script does not say:
+      // the map's own property may make it fewer (number({p}) of a Number property) — or more.
+      // Then it is not for the parser to refuse; the check counts again, with the map's properties.
+      const tooMany = (e) => /^Program needs \d+ blocks/.test(e);
+      const typeUnknown = (lint.propsRead || []).some((p) => !(propTypes && propTypes.has(p)));
+      if (!(typeUnknown && lint.errors.every(tooMany))) throw blocksError(lint.errors.map((message, i) => ({ line: lint.errorLines[i], message })));
+    }
     const a = {
       kind: "blocks",
       name,
@@ -1009,19 +1017,22 @@ export function parseScript(src, opts) {
   const actions = [];
   const commands = splitLines(src);
   // The types of the properties this script declares (wherever in the script, as the runner
-  // knows them when it builds): a blocks command is counted with them, because number({p})
-  // needs fewer blocks for a Number property. Whether the types fit is the runner's check.
+  // knows them when it builds — see src/proptypes.mjs): a blocks command is counted with them,
+  // because number({p}) needs fewer blocks for a Number property and a text function one more.
+  // Every way of saying a type counts: a property line, place property { Property Type = … },
+  // an options line, and a remove. Whether the types fit is the runner's check.
   // (opts.propTypes: properties declared somewhere else — the devices of a JSON map, for its "then" lines.)
-  const propTypes = new Map(opts && opts.propTypes ? opts.propTypes : []);
+  const said = [];
   for (const { text } of commands) {
-    if (!/^\s*(?:set\s+)?prop(?:erty)?\s/i.test(text)) continue;
+    if (!/^\s*(?:(?:set\s+)?prop(?:erty)?|place|add|put|options?|set\s+option|settings?|configure|remove|delete)\s/i.test(text)) continue;
     try {
-      const declared = parseCommand(text);
-      if (declared && declared.kind === "property" && declared.name) propTypes.set(declared.name, declared.propertyType);
+      const a = parseCommand(text);
+      if (a) said.push(a);
     } catch {
       /* a mistake in this line is reported in its turn, below */
     }
   }
+  const propTypes = resolvePropTypes(declaredPropTypes(said), opts && opts.propTypes ? opts.propTypes : null);
   for (const { text, line } of commands) {
     let a;
     try {

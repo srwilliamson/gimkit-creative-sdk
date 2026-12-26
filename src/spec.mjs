@@ -48,6 +48,7 @@ import { parseProgram, lintProgram, retypeProgram } from "./blocks.mjs";
 import { parseCommand, parseScript, DEVICE_OPTIONS } from "./commands.mjs";
 import { findDevice, suggestDevices, requireOption, coerceOptionValue, closest } from "./catalog.mjs";
 import { resolveWireEnds, resolveBlockEvent } from "./direct/editor.mjs";
+import { newPropTypeState, stepPropTypes, resolvePropTypes } from "./proptypes.mjs";
 
 const TOP_KEYS = ["name", "layout", "place", "remove", "devices", "map", "wires", "unwire", "then"];
 const LAYOUT_KEYS = ["origin", "gap", "fit"];
@@ -699,10 +700,15 @@ function readThen(value, problems, propTypes = null) {
     return [];
   }
   const out = [];
+  // What the lines so far said about property types: a later line's block code is counted with it.
+  const said = newPropTypeState();
   lines.forEach((text, i) => {
     try {
       // The line numbers would count inside this one entry, not in the JSON file: leave them out.
-      for (const { line: _line, ...action } of parseScript(text, propTypes ? { propTypes } : undefined)) out.push({ ...action, source: `then[${i}]` });
+      for (const { line: _line, ...action } of parseScript(text, { propTypes: resolvePropTypes(said, propTypes) })) {
+        stepPropTypes(said, action);
+        out.push({ ...action, source: `then[${i}]` });
+      }
     } catch (err) {
       problems.add(`then[${i}]`, err.message.replace(/^Line 1: /, ""));
     }

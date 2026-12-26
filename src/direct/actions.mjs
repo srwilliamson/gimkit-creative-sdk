@@ -10,6 +10,7 @@
 import { requireDevice, findDevice as catalogDevice, displayOptionValue, optionsOfKind, optionHidden, defaultOptions } from "../catalog.mjs";
 import { compileProgram, appendWorkspace, describeWorkspace, catalogBlockCap } from "../blockjson.mjs";
 import { parseProgram, retypeProgram } from "../blocks.mjs";
+import { newPropTypeState, stepPropTypes, resolvePropTypes } from "../proptypes.mjs";
 import { DirectError, resolveWireEnds, newDeviceId } from "./editor.mjs";
 
 /** How far (map pixels) from a script position a device may sit and still be "the device there". */
@@ -41,7 +42,7 @@ export class DirectRun {
     this.camera = null;
     this.cameraAt = 0;
     this.cameraFrozen = false;
-    this.propTypes = new Map(); // from the script: property name → "Number" | "Text" | "True/False"
+    this.propState = newPropTypeState(); // what the commands that ran said about property types (src/proptypes.mjs)
     this.rehearsal = false; // the editor is a stand-in: nothing on a page can be clicked or pictured
     this.memos = new WeakMap(); // action → what its first try decided (see memo)
   }
@@ -174,14 +175,28 @@ export class DirectRun {
     throw new DirectError(`No ${what}${name ? ` named "${name}"` : Number.isFinite(a.x) ? ` at (${a.x},${a.y})` : ""} on the map — place it first`);
   }
 
-  /** Property types for block code: the map's own Property devices, overridden by the script's. */
-  async knownPropTypes() {
+  /**
+   * The map's own Property devices: { types: property name → type, devices: the names a command
+   * can call each device by (its own name, the property it holds) → that property }.
+   */
+  async mapProperties() {
     const types = new Map();
+    const devices = new Map();
     for (const d of await this.editor.devices()) {
-      if (d.type === "property" && d.options.propertyName) types.set(d.options.propertyName, VALUE_TYPE_NAME[d.options.valueType] || "Number");
+      if (d.type !== "property" || !d.options.propertyName) continue;
+      types.set(d.options.propertyName, VALUE_TYPE_NAME[d.options.valueType] || "Number");
+      devices.set(d.options.propertyName, d.options.propertyName);
+      if (d.name) devices.set(d.name, d.options.propertyName);
     }
-    for (const [k, v] of this.propTypes) types.set(k, v);
-    return types;
+    return { types, devices };
+  }
+
+  /**
+   * Property types for block code that no check has typed: what the commands of this session
+   * said, over what the map holds now (src/proptypes.mjs).
+   */
+  async knownPropTypes() {
+    return resolvePropTypes(this.propState, (await this.mapProperties()).types);
   }
 }
 
@@ -396,9 +411,7 @@ const executors = {
     if (!valueType) throw new DirectError(`Unknown property type "${a.propertyType}" — use Number, Text or True/False`);
     const fixed = { propertyName: a.name, valueType, propertyType: a.scope || "global" };
     if (a.default !== undefined && a.default !== null) fixed[DEFAULT_KEY[valueType]] = a.default;
-    const r = await configure(run, a, "property", fixed);
-    run.propTypes.set(a.name, a.propertyType || "Number");
-    return r;
+    return configure(run, a, "property", fixed);
   },
 
   button(run, a) {
@@ -466,7 +479,9 @@ const executors = {
       target = { triggerType: existing[0].triggerType, triggerValue: existing[0].triggerValue, label: "its existing block code" };
     }
 
-    const propTypes = await run.knownPropTypes();
+    // The check types a script's block code with the whole script in view (a property may be
+    // declared further down); a command that comes without that goes by what is known now.
+    const propTypes = a.propTypes instanceof Map ? a.propTypes : await run.knownPropTypes();
     const program = retypeProgram(typeof a.ast === "object" && a.ast ? a.ast : parseProgram(a.program, { lint: false }), propTypes);
     const compiled = compileProgram(program, { device: d.type, propTypes });
     if (compiled.errors.length) throw new DirectError(compiled.errors.join("; "), { errors: compiled.errors });
@@ -648,7 +663,11 @@ export async function executeDirect(run, action) {
   const fn = typeof kind === "string" && Object.hasOwn(executors, kind) ? executors[kind] : null;
   if (!fn) return { ok: false, detail: unknownCommand(kind) };
   try {
-    return await fn(run, action);
+    const r = await fn(run, action);
+    // A command that ran may have said something about a property's type (a property line, a
+    // place or options line with Property Type, a remove): the next block code is built with it.
+    if (r && r.ok && run && run.propState) stepPropTypes(run.propState, action);
+    return r;
   } catch (err) {
     return { ok: false, detail: err.message, retry: !!err.timedOut, ...(err.errors ? { errors: err.errors } : {}) };
   }
@@ -679,7 +698,10 @@ export function describeDirect(a) {
       const ev = !a.event ? "its event" : a.event.kind === "channel" ? `channel "${a.event.channel}"` : a.event.kind === "triggered" ? "when triggered" : `"${a.event.label || a.event.kind}"`;
       let pieces = "?";
       try {
-        pieces = compileProgram(typeof a.ast === "object" && a.ast ? a.ast : parseProgram(a.program, { lint: false })).pieces;
+        // Counted with the types the check found, as the run builds it (a text function on a Number property is one block more).
+        const types = a.propTypes instanceof Map ? a.propTypes : null;
+        const ast = typeof a.ast === "object" && a.ast ? a.ast : parseProgram(a.program, { lint: false });
+        pieces = compileProgram(types ? retypeProgram(ast, types) : ast, { propTypes: types }).pieces;
       } catch {
         /* reported by validation */
       }
