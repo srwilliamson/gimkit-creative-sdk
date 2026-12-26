@@ -20,7 +20,7 @@ device with every setting. It is long on purpose. Read Part 1 before you write a
 - Part 2 — Scripts that work (copy their shape)
 - Part 3 — The complete language reference
 - Part 4 — Every device you can place: settings, wires, block code
-- Part 5 — Terrain names, and what cannot be placed
+- Part 5 — Names to copy: terrains, items, props, skins — and what cannot be placed
 
 ---
 
@@ -36,8 +36,8 @@ device with every setting. It is long on purpose. Read Part 1 before you write a
    message back, change exactly what it says — the messages are precise.
 
 Do **not** hand back JavaScript, JSON you invented, Gimkit "block" pictures, or steps to
-click through. The script is the whole answer. (A JSON map format exists — Part 3 — but the
-script form is easier to get right.)
+click through. The script is the whole answer. (The SDK also reads maps written as JSON; that
+form is not described in this file. Write the script form.)
 
 ## 1.2 How a Gimkit Creative map works (the model to think in)
 
@@ -49,7 +49,7 @@ script form is easier to get right.)
     that *receives on* that channel reacts. This is the normal way. Channel names are plain
     text and **capital letters count** (`Go` and `go` are two channels).
   - **Wires.** A wire leads from one device's output to another device's input. At most one
-    wire between any two devices. Use channels unless you have a reason.
+    wire from one device to another. Use channels unless you have a reason.
 - **Properties** hold the game's state (a score, a flag, a name). A Property is a device too.
   Its value lives for the whole game. Property names are exact: **capital letters count**.
 - **Block code** is a small program attached to a device for one event ("when triggered",
@@ -78,85 +78,117 @@ script form is easier to get right.)
 5. Give every device a **name in double quotes** and use that name afterwards:
    `place trigger "Gate" at world 15800,16000`. Names must be unique (capital letters do
    **not** count for device names: `"Gate"` and `"gate"` are the same), at most 64 characters.
+   **A property's name is a device name too**: `property score = 0 …` and a sign called
+   `"Score"` collide. Call the sign `"Score Sign"`.
 6. A script is read **top to bottom**. The line that places a device comes before every line
    that uses it. Declare a property before the block code that reads it.
+7. **A second version is built on top of the first.** When the person comes back for a change,
+   the map still holds what the earlier script built: a device the new script no longer
+   names stays there and keeps working, and so does block code on a channel the new script
+   no longer uses. So keep every name, kind and position you do not mean to change, and for
+   each device of the earlier version that you renamed, dropped, or whose
+   `blocks … on <channel>` now uses another channel, write `remove "Old Name"` at the top of
+   the new script (removing a device that is not there is not a mistake) and place it again
+   below. Or tell the person to build the new version on an empty map.
 
 **Devices and their settings**
 
-7. Use only device kinds from Part 4 and only the settings listed for that device, spelled as
+8. Use only device kinds from Part 4 and only the settings listed for that device, spelled as
    written there. `place <device kind> "Name" at world x,y { Setting = value; Setting = value }`.
-8. A setting's value is a number, `yes`/`no`, one of the choices listed, or text. Text with a
-   space or a sign in it goes in double quotes. A number must be inside the range shown.
-9. Some devices and settings are for Gimkit's own staff. They are **not** in Part 4 (Part 5
-   lists them). Gimkit ignores them silently, so the SDK refuses them: do not use them.
-10. The four most used devices have short commands. Prefer them:
-    - `button "Name" transmits <channel>` — the channel a press sends on
-    - `trigger "Name" receives <channel>` — the channel that sets the Trigger off
-      (add `delay N` for N seconds, `hidden` to hide it)
-    - `text "words"` / `place text "Name" at world x,y { Text = words }` — a sign
+   A setting marked *only when …* in Part 4 has an effect only while that other setting has
+   that value: write both. The name of an item, a prop, a skin or a terrain comes from
+   Part 5, spelled exactly (`Tree (Red)`, not `Tree`).
+9. A setting's value is a number, `yes`/`no`, one of the choices listed, or text.
+   **Text always goes in double quotes**: `Text = "Level # 1"`, `Button Message = "Press me"`.
+   Without them a `#`, a `;` or a comma cuts the text short. A number must be inside the
+   range shown. A setting with choices takes exactly one of the choices printed for it:
+   `Max Health = 35` is refused when 35 is not in the list.
+10. Some devices and settings are for Gimkit's own staff. Gimkit ignores them silently, so
+    the SDK refuses them. Staff-only devices are listed in Part 5; staff-only settings are
+    simply not printed in Part 4. Do not use either.
+11. The four most used devices have short commands. Prefer them. Each of them needs
+    `at world x,y` unless a `place` line above already placed the device:
+    - `button "Name" transmits <channel> at world x,y` — the channel a press sends on
+    - `trigger "Name" receives <channel> at world x,y` — the channel that sets the Trigger off
+      (add `delay N` for N seconds, `hidden` to hide it; both go before `at`)
+    - `place text "Name" at world x,y { Text = "words" }` — a sign with a name of its own,
+      which block code needs (`text "words" at world x,y` is the short form: a sign named
+      after its words)
     - `property name = value at world x,y` — a stored value; the value decides its type:
       `0` a Number, `"word"` a Text, `true` a True/False. **Whole numbers only.**
 
 **Block code**
 
-11. `blocks "Device" { … }` runs on the device's own event (for a Trigger: when it is
+12. `blocks "Device" { … }` runs on the device's own event (for a Trigger: when it is
     triggered). `blocks "Sign" on <channel> { … }` runs when the channel fires — that form
     is for a Text, a Game Overlay, a Notification, a Popup and a few more (Part 4 says
     "block code runs … on a channel" for those).
-12. **A Trigger has one block code and one channel.** Do not write `blocks "T" on other`
-    for a Trigger that already receives a different channel.
-13. **At most 75 blocks in one block code**, and every piece counts: `set A = 1` is 2 blocks,
+13. **A Trigger has one block code and one channel.** Do not write `blocks "T" on other`
+    for a Trigger that already receives a different channel. And two `blocks "T" { … }`
+    commands for the same Trigger do not add up: **the second replaces the first** (the
+    Check warns). Write all of it in one `blocks`, or continue in a second Trigger.
+14. **At most 75 blocks in one block code**, and every piece counts: `set A = 1` is 2 blocks,
     `broadcast go` is 2, `property score = {score} + 1` is 6. Stay well under: about
     **10 short statements** per block code. Need more? Let the first Trigger `broadcast` a
     channel that a second Trigger receives, and continue there.
-14. At most **6 block codes on one device**, and each block code costs 500 of the map's
-    100,000 memory. A map with 150 block codes does not fit.
-15. **There are no loops** (`while`, `for`, `repeat` do not exist) and no lists. To repeat
+15. At most **6 block codes on one device**, and each block code costs 500 of the map's
+    100,000 memory: a Trigger with block code costs 540, so a map holds about 180 of them
+    at most, and fewer with anything else on it.
+16. **There are no loops** (`while`, `for`, `repeat` do not exist) and no lists. To repeat
     something over time, let a Trigger with a `delay` send on the channel that triggers it
     (Part 2 has a clock built that way).
-16. **Variables forget.** A variable (`set A = …`) lasts for one run of one block code. What
+17. **Variables forget.** A variable (`set A = …`) lasts for one run of one block code. What
     must be remembered goes into a property (`property score = …`), read back as `{score}`.
-17. `text = …` works **only on a Text or a Game Overlay**. To change a sign from a Trigger,
+18. `text = …` works **only on a Text or a Game Overlay**. To change a sign from a Trigger,
     `broadcast` a channel and give the sign `blocks "Sign" on <that channel> { text = … }`.
-18. `+` adds numbers and joins text: `"Score: " + {score}`. Do not do arithmetic on text.
+19. `+` adds numbers and joins text: `"Score: " + {score}`. Do not do arithmetic on text.
     Compare like with like. `and` / `or` need comparisons on both sides
     (`{a} > 0 and {b} > 0`). No chained comparisons (`0 < A < 5`).
-19. Only the functions in Part 3 ("Functions") exist: `random(a, b)`, `round`, `floor`, `ceil`,
+20. Only the functions in Part 3 ("Functions") exist: `random(a, b)`, `round`, `floor`, `ceil`,
     `abs`, `sqrt`, the other number functions listed there, `text(x)`, `number(x)`, `len` and
     the text functions. There is no `max`, no `min`, no string formatting, no time of day.
-    Operators: `+ - * / ^ %`, the comparisons, `and`, `or`, `not`.
-20. A text function (`len`, `charat`, …) needs text. On a property declared as a Number it
+    Operators: `+ - * / ^ %`, the comparisons, `and`, `or`, `not`. A few devices add blocks
+    of their own (Part 4 lists them under "Its own blocks", with how to write each).
+21. A text function (`len`, `charat`, …) needs text. On a property declared as a Number it
     works. On a number held in a **variable** it does not (measured: no answer, or the block
     code stops): write `len(text(N))`.
-21. Do not use `append`. Write each block code whole.
+22. Do not use `append`. Write each block code whole.
 
 **Channels and wires**
 
-22. Every channel that is transmitted should be received somewhere, and the other way round.
+23. Every channel that is transmitted should be received somewhere, and the other way round.
     The Check warns about a channel with only one end; treat that warning as a mistake unless
-    you meant it.
-23. Prefer channels. If you wire: `wire "From" -> "To"`; only one wire between two devices; a
-    second input of the same device is reached through a Wire Repeater (Part 3, "wire").
+    you meant it. (A channel whose name block code puts together — `broadcast "room-" + {n}` —
+    is matched by the fixed part of its name: a Trigger that receives `room-1` fits it.)
+    A setting that names a property (a leaderboard's `Score Property`, a Counter's
+    `Property To Update`) needs that property declared, with the same capitals.
+24. Prefer channels. If you wire, name both ends with the names Part 4 gives under "Wires out"
+    and "Wires in": `wire "Open" "Button pressed" -> "Sign" "Show text"`. Only one wire from
+    one device to another; a second input of the same device is reached through a Wire
+    Repeater (Part 3, "wire").
 
 **Size**
 
-24. The map has **100,000 memory**. Rough costs: a Property 10, a Trigger 40, a Button 50, a
+25. The map has **100,000 memory**. Rough costs: a Property 10, a Trigger 40, a Button 50, a
     Text 60, a block code 500, a wire 10, a floor tile 2, a wall tile 3. The Check prints the
-    total. At most 128 Properties; Part 4 gives the most of each device kind.
-25. A sign shows at most 256 characters; a channel name is at most 100 characters.
+    total. At most 128 Properties; Part 4 gives the most of each device kind. Above 80,000
+    memory, or with more than 102 Properties, the Check adds a remark that the map is
+    getting full: that one is a notice, not a mistake.
+26. A sign shows at most 256 characters; a channel name is at most 100 characters.
 
 **Terrain**
 
-26. `terrain "Name" x1,y1 to x2,y2` paints a rectangle of floor, in **tile numbers**, not
+27. `terrain "Name" x1,y1 to x2,y2` paints a rectangle of floor, in **tile numbers**, not
     pixels: one tile is 64 pixels, so world 16000 is tile 250. Use a terrain name from
     Part 5, spelled exactly. At most 4,000 tiles in one command; walls (Part 3, "terrain")
     at most 2,500 in a map. Terrain is decoration and walls; a map works without any.
 
 **Leave these alone**
 
-27. Do not write `layout`, `click`, `press`, `screenshot`, `prepare`, `wait`, `note` or
+28. Do not write `layout`, `click`, `press`, `screenshot`, `prepare`, `wait`, `note` or
     `read`. They are for people driving the editor by hand; a map script does not need them,
-    and `screenshot` does not work in the extension.
+    and `click`, `press` and `screenshot` do not work in the extension at all (its Check
+    refuses a script that holds one).
 
 ## 1.4 What cannot be done — say so instead of inventing
 
@@ -170,10 +202,14 @@ commands.
 - **Remembering between games.** Properties start again at their first value every game.
 - **Reading the map or the game from a script.** A script builds; it does not look. It cannot
   ask where a player is standing except through devices that detect that (a Zone, a Trigger
-  a player walks into).
+  a player walks into, or the Player Coordinates device, which gives x and y to block code).
 - **Staff-only devices and settings** (Part 5): an ordinary account cannot place them.
+- **Platformer devices and Season Ticket devices** (both marked in Part 4). The first exist
+  only in a platformer map, not in the ordinary top-down one a script is usually built on;
+  the second need a paid Gimkit account, which the SDK cannot check. Ask the person before
+  using either.
 - **Publishing, inviting players, changing who may edit.** The SDK never does these.
-- **More than the limits** in rule 24, whatever the person asks.
+- **More than the limits** in rule 25, whatever the person asks.
 - **Testing.** Nobody has played your script when you hand it over. Say what you expect, and
   ask the person to press Check, Build, then ▶ and tell you what happened.
 
@@ -182,9 +218,12 @@ commands.
 - [ ] Every device has a quoted name, a kind from Part 4, and `at world x,y`.
 - [ ] There is a Spawn Pad, near the things a player must touch.
 - [ ] No two devices closer than 100 pixels.
-- [ ] Every setting name is copied from that device's entry in Part 4.
+- [ ] Every setting name is copied from that device's entry in Part 4, every choice is one printed there, and every text is in double quotes.
+- [ ] Every item, prop, skin and terrain name is copied from Part 5.
+- [ ] No sign, Button or Trigger has the name of a property.
 - [ ] Every channel has a sender and a receiver, spelled the same, same capitals.
 - [ ] Every `{property}` in block code is declared by a `property` line above it, same capitals.
 - [ ] Block code is only on devices that can hold it; `text =` only on a Text or Game Overlay.
 - [ ] No block code is long (about 10 statements at most); no loops; no `append`.
+- [ ] If this is a changed version of an earlier script: a `remove "…"` line at the top for every device that was renamed or dropped (or the person builds on an empty map).
 - [ ] Nothing in the script was invented: every command is in Part 3.

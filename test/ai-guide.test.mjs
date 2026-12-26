@@ -17,7 +17,7 @@ test("AI-GUIDE.md is up to date, and every script in it passes the check and bui
 
 test("it has its five parts, an entry for every device an ordinary account can place, and no device it cannot", () => {
   const guide = fs.readFileSync(fromRoot("AI-GUIDE.md"), "utf8");
-  for (const part of ["# Part 1 — The rules", "# Part 2 — Scripts that work", "# Part 3 — The complete language reference", "# Part 4 — Every device you can place", "# Part 5 — Terrain names, and what cannot be placed"]) assert.ok(guide.includes(part), part);
+  for (const part of ["# Part 1 — The rules", "# Part 2 — Scripts that work", "# Part 3 — The complete language reference", "# Part 4 — Every device you can place", "# Part 5 — Names to copy, and what cannot be placed"]) assert.ok(guide.includes(part), part);
   const part4 = guide.slice(guide.indexOf("# Part 4"), guide.indexOf("# Part 5"));
   for (const name of ["Trigger", "Button", "Text", "Property", "Spawn Pad", "Zone", "Item Granter", "Wire Repeater", "Lifecycle", "End Game"]) assert.ok(part4.includes(`### ${name}\n`), name);
   assert.ok(!part4.includes("### Achievement\n"), "a staff-only device has no entry among the placeable ones");

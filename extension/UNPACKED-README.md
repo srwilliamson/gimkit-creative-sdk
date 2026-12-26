@@ -15,10 +15,15 @@ After the files here change, press ↻ on the extension's card and reload the ed
 ## Use it
 
 1. Click `>_`, paste a script into the box (or click **Example**).
-2. **Check** says what the script would do and lists mistakes with their line.
-3. **Build** (or Ctrl+Enter) checks, builds, and saves the map. The log shows each step.
+2. **Check** lists mistakes with their line and adds up the map memory. It changes nothing.
+3. **Build** (or Ctrl+Enter) checks, builds, and saves the map. The log shows each step, and
+   its last line says whether the map was saved.
 
-- Building the same script again changes nothing: what is already there is kept.
+- Building the same script again changes nothing: what is already there is kept. (The one
+  exception is `blocks … append`, which adds its blocks again.)
+- `click`, `press` and `screenshot` work only from a terminal (`gkc run`): a script that
+  holds one is not built here, and Check says which line.
+- Keep the editor's tab in front while a build runs; in a hidden tab every step takes about a second.
 - A game must not be running; the status line says when one is.
 - The button is only there on a map you can edit. It goes away while Gimkit's own Add panel is
   open, as the **+** does, and comes back with it.

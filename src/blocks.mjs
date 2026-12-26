@@ -935,6 +935,7 @@ export function lintProgram(parsed, { propTypes = null, device = null, appended 
   let setsText = false;
   let usesPlayer = false;
   let dynamicBroadcast = false;
+  const computedBroadcasts = []; // the expressions of broadcasts whose channel name is put together at run time
   const typeOf = (e) => exprType(e, propTypes);
 
   const checkExpr = (e, where) => {
@@ -1007,6 +1008,7 @@ export function lintProgram(parsed, { propTypes = null, device = null, appended 
         if (s.expr) {
           checkExpr(s.expr, where);
           dynamicBroadcast = true;
+          computedBroadcasts.push(s.expr);
         } else channelsBroadcast.add(s.channel);
       } else if (s.op === "block") for (const a of s.args || []) checkExpr(a.expr, where);
       else if (s.op === "if") {
@@ -1042,6 +1044,7 @@ export function lintProgram(parsed, { propTypes = null, device = null, appended 
     errorLines,
     warningLines,
     dynamicBroadcast,
+    computedBroadcasts,
     propsRead: [...propsRead],
     propsWritten: [...propsWritten],
     channelsBroadcast: [...channelsBroadcast],

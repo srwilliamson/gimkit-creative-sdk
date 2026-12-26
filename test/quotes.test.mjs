@@ -69,7 +69,7 @@ const CASES = [
   ["never closed, the next option is quoted (two lines)", popup('  Header Text = "Welcome', '  Content Text = "Find the three keys"'), /^ERROR Line 2: Cannot parse option "Header Text = "Welcome" — the quote that opens the value is never closed/],
   ["never closed, the next option is plain", popup('  Header Text = "Welcome', "  Content Text = Find the keys"), /^ERROR Line 2: Cannot parse option "Header Text = "Welcome" — the quote that opens the value is never closed/],
   ["never closed on the last option", popup("  Header Text = Welcome", '  Content Text = "Find the three keys'), /^ERROR Line 3: Cannot parse option "Content Text = "Find the three keys" — the quote that opens the value is never closed/],
-  ["never closed, and the body's } stands on the last option's line", L('place popup "P" at r0c0 {', '  Header Text = "Welcome', "  Content Text = Find }", 'place trigger "T" at r0c1'), /^ERROR Line 2: the quote that opens the value on this line is never closed/],
+  ["never closed, and the body's } stands on the last option's line", L('place popup "P" at r0c0 {', '  Header Text = "Welcome', "  Content Text = Find }", 'place trigger "T" at r0c1'), /^ERROR Line 2: .*the quote that opens the value is never closed/],
   ["never closed, the next option's value holds quote marks", popup('  Header Text = "Welcome', '  Content Text = He said "hi"'), /^ERROR Line 2: .*the quote that opens the value is never closed/],
   // ---- single quotes never span lines
   ["single quotes over two lines", popup("  Header Text = 'Line one", "Line two'"), /^ERROR Line 2: Cannot parse option "Header Text = 'Line one" — a text that goes over several lines is written in double quotes: Header Text = "Line one … Line two"/],

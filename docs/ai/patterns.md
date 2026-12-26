@@ -15,7 +15,7 @@ value, block code that changes it, and a sign that shows it.
 place spawn pad "Start" at world 16000,16000
 
 # Something to press. It sends on the channel "pressed".
-place button "Press Me" at world 16000,16100 { Button Message = Press me; Interaction Radius = 150 }
+place button "Press Me" at world 16000,16100 { Button Message = "Press me"; Interaction Radius = 150 }
 button "Press Me" transmits pressed
 
 # The stored value. 0 makes it a Number.
@@ -30,7 +30,7 @@ blocks "Adder" {
 }
 
 # The sign. Only a Text (or a Game Overlay) can do "text = …".
-place text "Counter Sign" at world 16000,15860 { Text = Press the button!; Text Size = 40 }
+place text "Counter Sign" at world 16000,15860 { Text = "Press the button!"; Text Size = 40 }
 blocks "Counter Sign" on show-count {
   text = "Presses: " + {presses}
 }
@@ -50,7 +50,7 @@ going by itself.
 ```gkc
 place spawn pad "Start" at world 16000,16000
 
-# A Lifecycle sends once, when the game starts.
+# A Lifecycle sends once, when the game starts (measured with one player).
 place lifecycle "Game Start" at world 15700,15800 { Event = Game Start; When event occurs, transmit on = tick }
 
 property seconds = 0 at world 15800,15800
@@ -64,7 +64,7 @@ blocks "Tick" {
   broadcast show-clock
 }
 
-place text "Clock" at world 16000,15860 { Text = 0 s; Text Size = 40 }
+place text "Clock" at world 16000,15860 { Text = "0 s"; Text Size = 40 }
 blocks "Clock" on show-clock {
   text = {seconds} + " s"
 }
@@ -77,7 +77,7 @@ An `if` in block code, a second sign, and the End Game device.
 ```gkc
 place spawn pad "Start" at world 16000,16000
 
-place button "Collect" at world 16000,16100 { Button Message = Collect a point; Interaction Radius = 150 }
+place button "Collect" at world 16000,16100 { Button Message = "Collect a point"; Interaction Radius = 150 }
 button "Collect" transmits point
 
 property score = 0 at world 16250,16200
@@ -90,7 +90,7 @@ blocks "Scorer" {
   if {score} >= 5 then broadcast game-over
 }
 
-place text "Score Sign" at world 16000,15860 { Text = Score: 0; Text Size = 40 }
+place text "Score Sign" at world 16000,15860 { Text = "Score: 0"; Text Size = 40 }
 blocks "Score Sign" on show-score {
   text = "Score: " + {score}
 }
@@ -117,7 +117,7 @@ blocks "Greeter" {
   broadcast show-visits
 }
 
-place text "Room Sign" at world 16400,15800 { Text = Nobody has been in here; Text Size = 30 }
+place text "Room Sign" at world 16400,15800 { Text = "Nobody has been in here"; Text Size = 30 }
 blocks "Room Sign" on show-visits {
   text = "Visits: " + {visits}
 }
@@ -134,7 +134,7 @@ part and sends on a channel that the second Trigger receives.
 ```gkc
 place spawn pad "Start" at world 16000,16000
 
-place button "Roll" at world 16000,16100 { Button Message = Roll the dice }
+place button "Roll" at world 16000,16100 { Button Message = "Roll the dice" }
 button "Roll" transmits roll
 
 property die = 0 at world 16250,16200
@@ -158,7 +158,7 @@ blocks "Judge" {
   broadcast show-dice
 }
 
-place text "Dice Sign" at world 16000,15860 { Text = Roll!; Text Size = 30 }
+place text "Dice Sign" at world 16000,15860 { Text = "Roll!"; Text Size = 30 }
 blocks "Dice Sign" on show-dice {
   text = "Rolled " + {die} + " - total " + {total} + " - best " + {best}
 }

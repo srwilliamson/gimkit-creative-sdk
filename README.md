@@ -873,7 +873,8 @@ writes two things (the bundler, esbuild, is fetched by `npx`):
 - `extension/dist/unpacked/` — **a whole extension, ready to load**: in Chrome open
   `chrome://extensions`, turn on *Developer mode*, *Load unpacked*, pick that folder.
   `node scripts/build-extension.mjs --unpacked <folder>` writes the same extension to a folder
-  of your choice.
+  of your choice (a new folder, or one that already holds this extension — a folder with
+  another extension's `manifest.json` is refused; use `--out` for that).
 - `extension/dist/gkc-builder.js` — the script alone: the parser, the check, the direct driver
   and a small menu as one plain file (about 1 MB). An extension of your own loads it as a
   content script in the page's own world;
@@ -891,13 +892,17 @@ After that:
    there is a second button that looks the same, with a `>_` on it. It is only there on a map
    you can edit.
 2. Click it and paste a `.gkc` script — or a JSON map — into the box.
-3. **Check** says what the script would do and lists mistakes with their line. **Build**
-   (or Ctrl+Enter) checks, builds, and saves the map; the log shows each step, as `gkc run` does.
+3. **Check** lists mistakes with their line and adds up the map memory, without changing
+   anything. **Build** (or Ctrl+Enter anywhere in the panel) checks, builds, and saves the map;
+   the log shows each step, as `gkc run` does, and its last line says whether the map was saved.
 
 What to know:
 
 - It is the same check and the same driver as `gkc run`, so running a script again changes
-  nothing, and everything in [Limits](#limits) holds here too.
+  nothing (except `blocks … append`, which adds its blocks again), and everything in
+  [Limits](#limits) holds here too.
+- Keep the editor's tab in front while a build runs: a browser slows a hidden tab's timers
+  down, and each step then takes about a second.
 - A game must not be running; the status line of the menu says when one is.
 - The button is a copy of the page's own **+** button, made from that element when the page
   is open: the same classes, so the same colours, size, hover and press, also after Gimkit
@@ -905,9 +910,14 @@ What to know:
   It stands one gap to the left of the **+**, follows it when the window changes, and goes away
   with it while Gimkit's Add panel is open. On a page where no such button is found, a plain
   **🧱 Build** button appears bottom-left instead; that one can be dragged.
-- What is typed in the box stays in the box: the editor's hotkeys do not see it.
+- What is typed in the box stays in the box: the editor's hotkeys do not see it. With the
+  panel closed, or the caret outside it, keys go to the editor as always.
 - The box and the open/closed state are kept in the browser (`localStorage`) across reloads.
-- Not in the menu: the click driver, the simulator, test games, `screenshot`.
+- Not in the menu: the click driver, the simulator, test games, and the three commands that
+  drive a browser window from outside — `click`, `press`, `screenshot`. Check and Build say
+  so for a script that holds one, and nothing is built.
+- The menu's helper in the page is `window.__gkcMenu`; a `gkc run` working in the same tab keeps
+  its own (`window.__gkc`), so the two do not disturb each other.
 - For other scripts on the page there is `window.__gkcBuilder`:
   `await __gkcBuilder.check(text)`, `await __gkcBuilder.build(text)`, `await __gkcBuilder.status()`.
 

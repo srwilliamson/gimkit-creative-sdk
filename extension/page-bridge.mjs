@@ -7,6 +7,10 @@
  * world) calls the same helper directly. The helper's code is the same; it is written out as
  * real code at build time (extension/generated/page-api-code.mjs), because a page may
  * forbid turning text into code (eval).
+ *
+ * The menu keeps its helper under a name of its own (window.__gkcMenu): a Node driver working
+ * in the same tab has its own under window.__gkc, perhaps of another version, and each side
+ * replacing the other's would throw away what that helper had noted (removed wires, notices).
  */
 import { installPageApi, PAGE_API_VERSION } from "./generated/page-api-code.mjs";
 
@@ -19,10 +23,10 @@ export class InPageBridge {
   }
 
   api() {
-    let g = this.win.__gkc;
+    let g = this.win.__gkcMenu;
     if (!g || g.v !== PAGE_API_VERSION) {
       installPageApi();
-      g = this.win.__gkc;
+      g = this.win.__gkcMenu;
     }
     if (!g) throw new Error("could not install the SDK helper in the editor page");
     return g;

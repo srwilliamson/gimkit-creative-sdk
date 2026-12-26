@@ -448,9 +448,11 @@ const COLOR_NAMES = {
   brown: "#8b4513",
 };
 
-function describeChoices(option, max = 12) {
+export function describeChoices(option, max = 12) {
   const names = allowedChoices(option).map(([, n]) => String(n));
-  return names.length > max ? `${names.slice(0, max).join(", ")}, … (${names.length} choices)` : names.join(", ");
+  // A choice that holds a comma itself ("Health, Then Shield"): another sign between the choices.
+  const sep = names.some((n) => n.includes(",")) ? " · " : ", ";
+  return names.length > max ? `${names.slice(0, max).join(sep)}${sep}… (${names.length} choices)` : names.join(sep);
 }
 
 function coerceSelect(option, value, where) {
@@ -478,6 +480,21 @@ function pickChoice(option, value, where) {
     const words = isTrue ? TRUE_WORDS : FALSE_WORDS;
     const hit = choices.find(([v]) => v === isTrue) || choices.find(([v, n]) => words.has(String(n).toLowerCase()) || words.has(String(v).toLowerCase()));
     if (hit) return hit[0];
+  }
+  // A number means that number: the choice that stores it, or the one whose label is that number
+  // with its unit (50 → "50%", 1.5 → "1.5x"). It is never matched loosely — 35 is not "350", and
+  // 15 is not the choice that stores 1.5.
+  const isNumber = (x) => typeof x === "number" || (typeof x === "string" && /^-?\d+(?:\.\d+)?$/.test(x.trim()));
+  if (isNumber(typeof value === "number" ? value : s)) {
+    const num = Number(s);
+    const stored = choices.filter(([v]) => isNumber(v) && Number(v) === num);
+    if (stored.length === 1) return stored[0][0];
+    const labelled = choices.filter(([, n]) => {
+      const m = String(n).trim().match(/^(-?\d+(?:\.\d+)?)(?![\d.])/);
+      return m && Number(m[1]) === num;
+    });
+    if (labelled.length === 1) return labelled[0][0];
+    throw new Error(`${where}: "${value}" is not one of its choices (choices: ${describeChoices(option, 60)})`);
   }
   const q = norm(s);
   const loose = choices.filter(([v, n]) => norm(n) === q || norm(v) === q);
@@ -585,7 +602,7 @@ export function describeOption(option) {
   const bits = [];
   if (option.type === "select") bits.push(describeChoices(option, 8));
   else if (option.type === "numberInput") {
-    const range = option.min !== undefined || option.max !== undefined ? `${option.min ?? "…"} to ${option.max ?? "…"}` : "number";
+    const range = option.min !== undefined && option.max !== undefined ? `${option.min} to ${option.max}` : option.max !== undefined ? `a number up to ${option.max}` : option.min !== undefined ? `a number from ${option.min} up` : "number";
     bits.push(`${range}${option.allowEmpty ? ", or none" : ""}`);
   } else if (option.type === "textInput") bits.push(`${option.kind === "channel" ? "channel name" : option.kind === "property" ? "property name" : "text"}${option.maxLength ? ` (max ${option.maxLength})` : ""}`);
   else if (option.type === "color") bits.push("color (#rrggbb)");
@@ -593,6 +610,7 @@ export function describeOption(option) {
   else if (option.type === "terrainId") bits.push("terrain name");
   else if (option.type === "skinId") bits.push("skin name");
   else if (option.type === "itemsList") bits.push("list of items");
+  else if (option.type === "customAssetId") bits.push("the id of a shape drawn in Gimkit's own editor (a script cannot make one)");
   else bits.push(option.type);
   return bits.join(" ");
 }

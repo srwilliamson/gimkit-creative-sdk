@@ -162,8 +162,12 @@ text "Hello" color #ff0000 at r0c0   # a comment after a command
   of two lines. Nothing inside such a text is a comment or a brace (`"Tip # 1` keeps its
   `# 1`). The text ends at the first `"` that is the last thing on its line (or before a `;`
   or a comment); a pair of quote marks inside a line belongs to the text:
-  `"Line one` / `She said "hi""` is `Line one` and `She said "hi"`. A value in a body that
-  opens with `"` and never closes it is reported
+  `"Line one` / `She said "hi""` is `Line one` and `She said "hi"`. Two limits keep a
+  forgotten quote from swallowing the lines after it: a value that already has its closing
+  mark on its first line (`Header Text = "Mini" golf`) only goes on in the next line when
+  that line is not itself an option (`Label = value`), and a text does not go on past a line that
+  ends with `}` (its first line, or a later one whose `}` has no `{` before it on the line).
+  A value in a body that opens with `"` and never closes it is reported on its own line
   (`the quote that opens the value is never closed`). Single quotes do not go over lines.
 - **Colours** are `#rrggbb` (`#ff0000`) or one of the names black, white, red, green, blue,
   yellow, orange, purple, pink, gray, cyan, magenta, brown.
@@ -271,7 +275,7 @@ place button "B" at r0c0
 ```
 
 ```text
-[line 2] duplicate device name "T" — later commands by name would hit the wrong device
+[line 2] duplicate device name "T" — the Trigger "T" on line 1 already has it; later commands by name would hit the wrong device
 [line 3] place Button "B" at (100,120): another device ("T") is already placed at (100,120)
 ```
 

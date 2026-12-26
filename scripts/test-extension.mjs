@@ -134,6 +134,72 @@ try {
   text = await until(/summary: /);
   ok(/Run summary: 1\/1 ok/.test(text), "a JSON map builds too", text.split("\n").slice(-3).join(" | "));
 
+  // what the menu cannot do is said by Check, and Build then sends nothing
+  await page.locator("#gkcBuilderInput").fill('place trigger "Shot" at r6c0\nscreenshot before\nclick 100,100');
+  await page.locator("#gkcBuilderCheck").click();
+  text = await until(/— (OK|FAIL)/);
+  ok(/\[line 2\] screenshot works only from a terminal/.test(text) && /\[line 3\] click works only from a terminal/.test(text) && /FAIL/.test(text), "Check names the commands the menu cannot do (screenshot, click)", text);
+  const sentBefore = await page.evaluate(() => globalThis.__GKC_TEST_BRIDGE__.log.length);
+  await page.locator("#gkcBuilderBuild").click();
+  text = await until(/Validation failed/);
+  ok(/Validation failed with 2 problem/.test(text) && (await page.evaluate(() => globalThis.__GKC_TEST_BRIDGE__.log.length)) === sentBefore, "…and Build sends nothing for such a script", text);
+
+  // a save that does not get through: the menu says NOT saved, and the next Build sends the save
+  await page.evaluate(() => {
+    const b = globalThis.__GKC_TEST_BRIDGE__;
+    const real = b.call.bind(b);
+    window.__failSave = 1;
+    b.call = (method, ...args) => {
+      if (method === "send" && args[0] === "SAVE" && window.__failSave > 0) {
+        window.__failSave -= 1;
+        return Promise.reject(new Error("no connection"));
+      }
+      return real(method, ...args);
+    };
+  });
+  const saves = () => page.evaluate(() => globalThis.__GKC_TEST_BRIDGE__.log.filter((m) => m.type === "SAVE").length);
+  const savesBefore = await saves();
+  await page.locator("#gkcBuilderInput").fill('place trigger "Unsaved" at r7c0');
+  await page.locator("#gkcBuilderBuild").click();
+  text = await until(/summary: /);
+  ok(/NOT saved/.test(text) && !/Built and saved/.test(text) && /! The map was built but NOT saved/.test(text) && (await saves()) === savesBefore, "a save that fails: the log says NOT saved, in words, and never Built and saved", text.split("\n").slice(-5).join(" | "));
+  await page.locator("#gkcBuilderBuild").click();
+  text = await until(/summary: /);
+  ok(/Built and saved/.test(text) && (await saves()) === savesBefore + 1, "the next Build sends the save, although the script changes nothing more", text.split("\n").slice(-4).join(" | "));
+  await page.locator("#gkcBuilderBuild").click();
+  text = await until(/summary: /);
+  ok(/Nothing to change/.test(text) && (await saves()) === savesBefore + 1, "a build that changes nothing says so and does not save again", text.split("\n").slice(-3).join(" | "));
+
+  // Tab indents the selected lines instead of replacing them, and Ctrl+Z takes it back
+  const box = page.locator("#gkcBuilderInput");
+  const LINES = 'blocks "S" {\none\ntwo\n}';
+  await box.fill("");
+  await box.click();
+  await page.keyboard.type('blocks "S" {');
+  for (const word of ["one", "two", "}"]) {
+    await page.keyboard.press("Enter");
+    await page.keyboard.type(word);
+  }
+  await page.evaluate(() => {
+    const t = document.querySelector("#gkcBuilderInput");
+    t.setSelectionRange(t.value.indexOf("one"), t.value.indexOf("two") + 3);
+  });
+  await page.keyboard.press("Tab");
+  const indented = await box.inputValue();
+  await page.keyboard.press("Shift+Tab");
+  const back = await box.inputValue();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Control+z");
+  const undone = await box.inputValue();
+  ok(indented === 'blocks "S" {\n  one\n  two\n}' && back === LINES && undone === LINES, "Tab indents the selected lines, Shift+Tab and Ctrl+Z take it back", JSON.stringify([indented, back, undone]));
+  // Ctrl+Enter builds from anywhere in the panel, also after a click on Check (the caret stays in the box)
+  await box.fill('place trigger "ByKey" at r8c0');
+  await page.locator("#gkcBuilderCheck").click();
+  await until(/— (OK|FAIL)/);
+  await page.keyboard.press("Control+Enter");
+  text = await until(/summary: /);
+  ok(/Run summary: 1\/1 ok/.test(text), "Ctrl+Enter builds after a click on Check", text.split("\n").slice(-3).join(" | "));
+
   // typing: letters go into the box and nowhere else
   await page.locator("#gkcBuilderInput").fill("");
   await page.locator("#gkcBuilderInput").click();
@@ -192,6 +258,8 @@ try {
     await p.route("http://gkc.test/**", (route) => route.fulfill({ status: 200, contentType: "text/html", headers: { "content-security-policy": "script-src 'none'" }, body: BAR(extraCss) }));
     await p.goto("http://gkc.test/editor");
     await p.evaluate(() => {
+      window.__keys = [];
+      window.addEventListener("keydown", (e) => window.__keys.push(e.key));
       window.__clicks = { add: 0, page: 0 };
       document.querySelector("#bar button").addEventListener("click", () => (window.__clicks.add += 1));
       document.addEventListener("click", () => (window.__clicks.page += 1));
@@ -234,6 +302,16 @@ try {
     const clicks = await p.evaluate(() => window.__clicks);
     ok(!!panel && panel.y >= m.mine.top + m.mine.height && panel.x + panel.width <= 1280 && panel.y + panel.height <= 800, "a click opens the panel below it, inside the window", JSON.stringify(panel));
     ok(clicks.add === 0 && clicks.page === 0, "the click is the menu's alone: the page and its + did not get it", JSON.stringify(clicks));
+    // keys: with the panel open and the caret in the box they are the menu's; with the panel
+    // closed again they are the editor's (the copy must not keep the keyboard)
+    await p.keyboard.type("w");
+    const typedInBox = await p.evaluate(() => [window.__keys.length, document.querySelector("#gkcBuilderInput").value.endsWith("w")]);
+    await p.locator("#gkcBuilderDockButton").click();
+    await p.keyboard.press("w");
+    await p.keyboard.press("Space");
+    const afterClose = await p.evaluate(() => ({ keys: window.__keys.join(","), panel: getComputedStyle(document.querySelector("#gkcBuilderPanel")).display, focus: document.activeElement && document.activeElement.id }));
+    ok(typedInBox[0] === 0 && typedInBox[1] && afterClose.keys === "w, " && afterClose.panel === "none" && afterClose.focus !== "gkcBuilderDockButton", "with the panel closed the editor gets its keys again (Space does not reopen the menu)", JSON.stringify([typedInBox, afterClose]));
+    await p.locator("#gkcBuilderDockButton").click();
     // the + goes away (the editor's own Add panel is open): with our panel open the button stays…
     await p.evaluate(() => (document.querySelector("#bar").style.display = "none"));
     await p.waitForTimeout(700);

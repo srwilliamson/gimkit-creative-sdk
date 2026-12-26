@@ -595,7 +595,9 @@ const executors = {
     if (!d) return { ok: true, detail: "not on the map" };
     await run.editor.removeDevice(d.id);
     run.forget(d.id);
-    return { ok: true, id: d.id, detail: `removed ${typeName(d.type)}` };
+    // (Which property went with it, for the types later block code is built with.)
+    const held = d.type === "property" && d.options && d.options.propertyName ? { property: d.options.propertyName } : {};
+    return { ok: true, id: d.id, detail: `removed ${typeName(d.type)}`, ...held };
   },
 
   async read(run, a) {
@@ -669,7 +671,8 @@ export async function executeDirect(run, action) {
     const r = await fn(run, action);
     // A command that ran may have said something about a property's type (a property line, a
     // place or options line with Property Type, a remove): the next block code is built with it.
-    if (r && r.ok && run && run.propState) stepPropTypes(run.propState, action);
+    // (A removal that names no device — by position — is told by the property the removed device held.)
+    if (r && r.ok && run && run.propState) stepPropTypes(run.propState, kind === "remove" && r.property ? { kind: "remove", name: r.property } : action);
     return r;
   } catch (err) {
     return { ok: false, detail: err.message, retry: !!err.timedOut, ...(err.errors ? { errors: err.errors } : {}) };
@@ -684,7 +687,9 @@ export function describeDirect(a) {
   // …with the values as the run stores them: an option that holds text (a channel, a message, a
   // Text property's default) keeps the words as written — 007 stays "007", 001 stays "001".
   const written = a.raw || (a.options && !Array.isArray(a.options) && a.options.raw) || (a.changes && a.changes.raw) || null;
-  const device = a.deviceType || KIND_TYPE[a.kind] ? catalogDevice(a.deviceType || KIND_TYPE[a.kind]) : null;
+  // (The map's own settings are a device of a known kind, whether or not a script "places" it.)
+  const kindOfDevice = a.deviceType || KIND_TYPE[a.kind] || (a.kind === "option" && MAP_NAMES.has(lower(a.name)) ? "mapOptions" : null);
+  const device = kindOfDevice ? catalogDevice(kindOfDevice) : null;
   const opts = (o) => {
     const values = device ? { ...defaultOptions(device) } : null;
     return Object.entries(shown(o)).map(([k, v]) => {
@@ -704,6 +709,11 @@ export function describeDirect(a) {
         } catch {
           /* reported by the check */
         }
+      } else if (written && typeof written[k] === "string" && String(v) !== written[k]) {
+        // A device this script does not place: what kind of option this is (text, or a number / a
+        // switch) is only known on the map, so the plan shows the words as they are written —
+        // an option that holds text stores exactly those.
+        return `${k} = ${written[k]} (as written)`;
       }
       return `${k} = ${JSON.stringify(stored)}`;
     });

@@ -42,6 +42,43 @@ function el(tag, css, text) {
   return node;
 }
 
+/**
+ * Tab in a text box. Without a selection: two spaces at the caret. With one: every line it
+ * touches gets two spaces in front (`back`: loses up to two). The change goes through the
+ * browser's own editing (insertText), so Ctrl+Z takes it back; only where a browser has no
+ * such command is the text set directly.
+ */
+export function indent(box, back = false) {
+  const { selectionStart: a, selectionEnd: b, value } = box;
+  const put = (from, to, text, selA, selB) => {
+    box.setSelectionRange(from, to);
+    let done = false;
+    try {
+      done = typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("insertText", false, text);
+    } catch {
+      done = false;
+    }
+    if (!done) {
+      box.value = `${value.slice(0, from)}${text}${value.slice(to)}`;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    box.setSelectionRange(selA, selB);
+  };
+  if (a === b && !back) return put(a, b, "  ", a + 2, a + 2);
+  // The whole lines the selection touches (a selection that ends at a line's start does not touch that line).
+  const start = value.lastIndexOf("\n", a - 1) + 1;
+  const last = b > a && value[b - 1] === "\n" ? b - 1 : b;
+  const end = value.indexOf("\n", last) < 0 ? value.length : value.indexOf("\n", last);
+  const lines = value.slice(start, end).split("\n");
+  const changed = lines.map((l) => (back ? l.replace(/^ {1,2}|^\t/, "") : l.trim() ? `  ${l}` : l));
+  const text = changed.join("\n");
+  if (text === value.slice(start, end)) return undefined;
+  const first = changed[0].length - lines[0].length;
+  const selA = a === b ? Math.max(start, a + first) : start;
+  const selB = a === b ? selA : start + text.length;
+  return put(start, end, text, selA, selB);
+}
+
 /** `[2026-01-01T10:00:00.000Z] place Trigger…` → `place Trigger…` */
 export const withoutStamp = (line) => String(line).replace(/^\[\d{4}-\d\d-\d\dT[\d:.]+Z\]\s?/, "");
 
@@ -55,10 +92,18 @@ export function lineKind(line) {
   return "plain";
 }
 
+/** The last line of a build in which nothing failed (and whose save, if one was needed, worked). */
+export function doneLine(report) {
+  if (report.saved !== true) return "Nothing to change: the map already holds all of this.";
+  const appends = (report.warnings || []).some((w) => /uses append/.test(w));
+  return appends ? "Built and saved. (This script appends block code: building it again adds those blocks again.)" : "Built and saved. Building the same script again changes nothing.";
+}
+
 /** What the status line says about the editor, and whether a build can start. */
 export function describeStatus(s) {
   if (!s || s.reason === "no-editor") return { text: "No Gimkit Creative editor on this page", can: false, here: false };
   if (!s.ready) return { text: s.reason === "not-connected" ? "The editor is connecting…" : "The editor is loading…", can: false, here: true };
+  if (s.connection === "reconnecting") return { text: "The editor is reconnecting to Gimkit — wait a moment", can: false, here: true };
   if (s.connection === "lost" || s.offline) return { text: "The editor lost its connection to Gimkit — reload the page", can: false, here: true };
   if (s.phase && s.phase !== "preGame") return { text: "A game is running — end it (back to the editor) to build", can: false, here: true };
   const n = (v) => (Number.isFinite(v) ? v.toLocaleString("en-US") : "?");
@@ -77,8 +122,9 @@ export function isEditorPage(s) {
 /**
  * The editor's own "Add" button: a `button.btn-pushable` whose icon is a plus (seen on the real
  * page: <button class="btn-pushable" aria-label="Add (E)"> with three spans — shadow, edge,
- * front — and <i class="fas fa-plus"> inside the front one). Of several, the one furthest right
- * and highest; a hidden one does not count.
+ * front — and <i class="fas fa-plus"> inside the front one). Of several, one that is labelled
+ * "Add…" comes before any other plus button (a panel may have its own), then the one furthest
+ * right and highest; a hidden one does not count.
  */
 export function findAddButton(doc = document, except = null) {
   let best = null;
@@ -87,7 +133,9 @@ export function findAddButton(doc = document, except = null) {
     if (!b || (except && except.contains(b))) continue;
     const r = b.getBoundingClientRect();
     if (r.width < 8 || r.height < 8) continue;
-    if (!best || r.right > best.r.right + 1 || (Math.abs(r.right - best.r.right) <= 1 && r.top < best.r.top)) best = { b, r };
+    const named = /^\s*add\b/i.test(b.getAttribute("aria-label") || "");
+    const better = !best || (named && !best.named) || (named === best.named && (r.right > best.r.right + 1 || (Math.abs(r.right - best.r.right) <= 1 && r.top < best.r.top)));
+    if (better) best = { b, r, named };
   }
   return best ? best.b : null;
 }
@@ -122,7 +170,12 @@ export function copyOfAddButton(add, { label = "Build from a script", icon = "fa
     wrap.style.lineHeight = Number.isFinite(px) && size > 0 ? String(Math.round((px / size) * 1000) / 1000) : "normal";
   }
   const b = add.cloneNode(true);
-  b.removeAttribute("id");
+  // The copy is the menu's: no ids of the page (they would be on the page twice), no handlers
+  // written into the markup (onclick="…" would run the page's code for a click on the copy), not disabled.
+  for (const node of [wrap, b, ...b.querySelectorAll("*")]) {
+    for (const attr of [...node.attributes]) if (/^on/i.test(attr.name) || attr.name === "id" || attr.name === "name") node.removeAttribute(attr.name);
+  }
+  b.removeAttribute("disabled");
   b.setAttribute("aria-label", label);
   b.title = label;
   b.type = "button";
@@ -291,12 +344,17 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     const row = el("div", `color:${LINE_COLOR[kind] || COLORS.text};`, text);
     row.dataset.kind = kind;
     out.append(row);
-    while (out.childNodes.length > 600) out.firstChild.remove();
+    // A long build writes more rows than are kept: the oldest PROGRESS rows go first, so that
+    // every warning and every failure can still be read when it has ended.
+    while (out.childNodes.length > 600) {
+      const plain = [...out.childNodes].find((n) => n.dataset && n.dataset.kind !== "warn" && n.dataset.kind !== "bad");
+      (plain || out.firstChild).remove();
+    }
     out.scrollTop = out.scrollHeight;
   };
   const wipe = () => out.replaceChildren();
   const hint = () => {
-    if (!out.childNodes.length) say("Check tells you what the script would do. Build does it, then saves the map.", "plain");
+    if (!out.childNodes.length) say("Check looks for mistakes and adds up the map memory, without changing anything. Build checks, builds, then saves the map.", "plain");
   };
 
   // ---------------------------------------------------------------- showing and hiding
@@ -320,10 +378,13 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
       panel.style.maxHeight = `${Math.max(220, below)}px`;
     }
   };
-  const setOpen = (v) => {
+  const setOpen = (v, { remember = true } = {}) => {
     open = !!v;
+    // A closed panel must not keep the keyboard: the caret leaves the box, and keys are the editor's again.
+    if (!open && document.activeElement && panel.contains(document.activeElement)) document.activeElement.blur();
     panel.style.display = open ? "flex" : "none";
-    store.set(KEYS.open, open ? "1" : "0");
+    // (When the menu hides itself — the editor went away for a moment — the choice stays the person's.)
+    if (remember) store.set(KEYS.open, open ? "1" : "0");
     if (open) {
       hint();
       fitPanel();
@@ -349,7 +410,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     if (here !== shown) {
       shown = here;
       shownSince = Date.now();
-      if (!here && open) setOpen(false);
+      if (!here && open) setOpen(false, { remember: false });
       layout();
       if (here && mode !== "none" && store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
     }
@@ -431,12 +492,20 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   const doBuild = () =>
     working("Building…", async () => {
       const report = await builder.build(input.value, { stopOnFail: stop.checked });
-      if (report && !report.failed.length && report.total) say("Built and saved. Running the same script again changes nothing.", "ok");
+      if (!report || !report.total) return;
+      if (report.saved === false) say("NOT saved: the map holds what was built, but Gimkit has not stored it. Press Build again (it sends the save even when nothing else changes), or reload the page to go back to the last saved map.", "bad");
+      else if (!report.failed.length) say(doneLine(report), "ok");
     });
 
   // ---------------------------------------------------------------- events
-  check.addEventListener("click", doCheck);
-  build.addEventListener("click", doBuild);
+  check.addEventListener("click", () => {
+    input.focus({ preventScroll: true });
+    doCheck();
+  });
+  build.addEventListener("click", () => {
+    input.focus({ preventScroll: true });
+    doBuild();
+  });
   clear.addEventListener("click", wipe);
   close.addEventListener("click", () => setOpen(false));
   stop.addEventListener("change", () => store.set(KEYS.stop, stop.checked ? "1" : "0"));
@@ -452,17 +521,20 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => store.set(KEYS.script, input.value), 300);
   });
-  input.addEventListener("keydown", (e) => {
+  panel.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       doBuild();
+    }
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      /* the panel builds */
     } else if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      // Two spaces, so indenting a block body does not jump out of the box.
+      // Two spaces, so indenting a block body does not jump out of the box. Lines that are
+      // selected are indented (Shift+Tab: taken back), never replaced.
       e.preventDefault();
-      const { selectionStart: a, selectionEnd: b, value } = input;
-      input.value = `${value.slice(0, a)}  ${value.slice(b)}`;
-      input.selectionStart = input.selectionEnd = a + 2;
-      store.set(KEYS.script, input.value);
+      indent(input, e.shiftKey);
     } else if (e.key === "Escape") {
       input.blur();
     }
@@ -470,9 +542,40 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
 
   // What is typed or clicked in the menu is the menu's: the editor underneath must not act on it
   // (its hotkeys would open panels and move the view while a script is being typed).
-  for (const type of ["keydown", "keyup", "keypress", "mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel", "pointerdown", "pointerup", "pointermove", "touchstart", "touchend", "paste", "copy", "cut"]) {
+  // Keys are the menu's only while the caret is in its panel: a key pressed with the focus on
+  // the button beside the "+" is the editor's (its hotkeys and movement keys must keep working).
+  // And the END of something the editor saw begin is the editor's too: a key held on the map and
+  // let go in the box, a mouse button pressed on the map and let go over the panel — swallowing
+  // those would leave the editor with a key or a button "still down".
+  const keysDown = new Set(); // keys whose press the menu kept
+  let pressInside = false; // a mouse / pointer / touch press that began in the menu
+  for (const type of ["keydown", "keypress", "keyup"]) {
+    root.addEventListener(type, (e) => {
+      const mine = panel.contains(e.target);
+      if (type === "keydown" && mine) keysDown.add(e.code || e.key);
+      if (type === "keyup") {
+        if (!keysDown.delete(e.code || e.key)) return; // its press was the editor's
+      } else if (!mine) return;
+      e.stopPropagation();
+    });
+  }
+  for (const type of ["mousedown", "pointerdown", "touchstart"]) {
+    root.addEventListener(type, (e) => {
+      pressInside = true;
+      e.stopPropagation();
+    });
+  }
+  for (const type of ["mouseup", "pointerup", "touchend"]) {
+    root.addEventListener(type, (e) => {
+      if (pressInside) e.stopPropagation();
+      // (mouseup comes last of the three for one press; a touch ends with touchend.)
+      if (type !== "pointerup") pressInside = false;
+    });
+  }
+  for (const type of ["click", "dblclick", "contextmenu", "wheel", "pointermove", "paste", "copy", "cut"]) {
     root.addEventListener(type, (e) => e.stopPropagation());
   }
+  window.addEventListener("blur", () => keysDown.clear());
 
   // The button: a click opens the panel, a drag moves the button (and the place is remembered).
   let drag = null;
@@ -507,9 +610,14 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   button.addEventListener("pointercancel", () => {
     drag = null;
   });
+  // The copy beside the "+" is a real button: a click would leave the keyboard's focus on it,
+    // and the editor's keys would go nowhere. It is not given the focus at all.
+  dock.addEventListener("mousedown", (e) => e.preventDefault());
   dock.addEventListener("click", (e) => {
     e.preventDefault();
+    if (document.activeElement && dock.contains(document.activeElement)) document.activeElement.blur();
     setOpen(!open);
+    if (open) input.focus({ preventScroll: true });
   });
   window.addEventListener("resize", () => {
     if (!shown) return;

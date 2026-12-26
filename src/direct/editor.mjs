@@ -359,7 +359,8 @@ export class DirectEditor {
     const values = {};
     for (const key of resolved) values[key] = found[key];
     const warnings = [];
-    const merged = { ...current, ...values };
+    // (With the values the device starts with: a new device has those, whatever `current` lists.)
+    const merged = { ...defaultOptions(device), ...current, ...values };
     for (const key of Object.keys(values)) {
       const option = device.options.find((o) => o.key === key);
       if (option && optionHidden(option, merged)) warnings.push(`${device.name} option "${option.label}" is hidden with the device's other settings, so it has no effect`);

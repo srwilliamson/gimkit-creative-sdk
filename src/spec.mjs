@@ -48,7 +48,7 @@ import { parseProgram, lintProgram, retypeProgram } from "./blocks.mjs";
 import { parseCommand, parseScript, DEVICE_OPTIONS } from "./commands.mjs";
 import { findDevice, suggestDevices, requireOption, coerceOptionValue, closest } from "./catalog.mjs";
 import { resolveWireEnds, resolveBlockEvent } from "./direct/editor.mjs";
-import { newPropTypeState, stepPropTypes, resolvePropTypes } from "./proptypes.mjs";
+import { declaredPropTypes, resolvePropTypes } from "./proptypes.mjs";
 
 const TOP_KEYS = ["name", "layout", "place", "remove", "devices", "map", "wires", "unwire", "then"];
 const LAYOUT_KEYS = ["origin", "gap", "fit"];
@@ -573,7 +573,7 @@ function checkClashes(entries, problems) {
   }
 }
 
-function readDevices(spec, catalog, problems) {
+function readDevices(spec, catalog, problems, typesFor) {
   if (spec.place !== undefined && typeof spec.place !== "boolean") problems.add("place", `write "place": false when every device is already in the map, or leave it out — got ${show(spec.place)}`);
   if (spec.devices === undefined) return [];
   if (!Array.isArray(spec.devices)) {
@@ -583,8 +583,8 @@ function readDevices(spec, catalog, problems) {
   const entries = spec.devices.map((d, i) => readDevice(d, `devices[${i}]`, spec.place !== false, catalog, problems)).filter(Boolean);
   checkClashes(entries, problems);
   if (catalog) {
-    // Block code is typed with the properties this spec declares, as the runner does.
-    const propTypes = new Map(entries.filter((e) => e.command && e.command.kind === "property" && e.command.name).map((e) => [e.command.name, e.command.propertyType]));
+    // Block code is typed with the properties this spec declares — anywhere in it, as the runner does.
+    const propTypes = typesFor(entries);
     for (const e of entries) checkDevice(e, propTypes, problems);
   }
   return entries;
@@ -700,13 +700,11 @@ function readThen(value, problems, propTypes = null) {
     return [];
   }
   const out = [];
-  // What the lines so far said about property types: a later line's block code is counted with it.
-  const said = newPropTypeState();
   lines.forEach((text, i) => {
     try {
       // The line numbers would count inside this one entry, not in the JSON file: leave them out.
-      for (const { line: _line, ...action } of parseScript(text, { propTypes: resolvePropTypes(said, propTypes) })) {
-        stepPropTypes(said, action);
+      // (propTypes: what the whole spec says about its properties, the lines of "then" included.)
+      for (const { line: _line, ...action } of parseScript(text, { propTypes })) {
         out.push({ ...action, source: `then[${i}]` });
       }
     } catch (err) {
@@ -749,13 +747,30 @@ function readSpec(spec, { catalog }) {
   if (spec.name !== undefined && typeof spec.name !== "string") problems.add("name", `the map's title is text in quotes — got ${show(spec.name)}`);
   const layout = readLayout(spec.layout, problems);
   const removes = readRemoves(spec.remove, problems);
-  const entries = readDevices(spec, catalog, problems);
+  // The types block code is built with: everything the spec says about its properties, in the
+  // order its commands run — removals, devices, then the lines of "then" (src/proptypes.mjs).
+  // A line of "then" may declare or retype a property that block code above it reads.
+  let specTypes = new Map();
+  const typesFor = (list) => {
+    const { places, setup } = deviceActions(list);
+    const later = [];
+    for (const text of typeof spec.then === "string" ? [spec.then] : Array.isArray(spec.then) ? spec.then : []) {
+      if (typeof text !== "string") continue;
+      try {
+        later.push(...parseScript(text));
+      } catch {
+        /* reported when the line is read, below */
+      }
+    }
+    specTypes = resolvePropTypes(declaredPropTypes([...removes, ...places, ...setup, ...later]));
+    return specTypes;
+  };
+  const entries = readDevices(spec, catalog, problems, typesFor);
+  if (!catalog || !entries.length) typesFor(entries);
   const mapOptions = readOptions(spec.map, "map", problems);
   const unwires = readWires(spec.unwire, "unwire", problems);
   const wires = readWires(spec.wires, "wires", problems);
-  // A line of "then" knows the properties the devices above declare.
-  const declared = new Map(entries.filter((e) => e.command && e.command.kind === "property" && e.command.name).map((e) => [e.command.name, e.command.propertyType]));
-  const then = readThen(spec.then, problems, declared);
+  const then = readThen(spec.then, problems, specTypes);
   if (catalog) {
     const mapDevice = findDevice("mapOptions");
     if (mapOptions && mapDevice) checkOptions(mapDevice, mapOptions.changes, "map", problems);

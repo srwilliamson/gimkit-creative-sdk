@@ -208,7 +208,16 @@ export class GkcRunner {
     const L = new Layout({ originX: this.layout.originX, originY: this.layout.originY, gapX: this.layout.gapX, gapY: this.layout.gapY });
     for (const [k, v] of this.layout.named) L.remember(this.layout.spelling(k), v, v.type);
     const placed = new Map(); // name(lower) → { type, name, line }
-    const placedAt = new Map(); // "x,y" → { names: [lower], type, label, counted } — the device on that spot
+    // "x,y" → the device on that spot: { names: [lower], type, label, counted, at, key, spot, words?, prop? }.
+    // key: what the check files the device's settings, block codes and wires under — its first
+    // name, or a mark of its own while it has none. words / prop: what a Text shows, the property
+    // a Property holds: a run also finds a device by those, but they are not names.
+    const placedAt = new Map();
+    const standsAt = (at, spot, fields) => {
+      const entry = { ...fields, at, spot, key: fields.names[0] || `\u0001${at}` };
+      placedAt.set(at, entry);
+      return entry;
+    };
     if (single) {
       for (const [lower, p] of this.layout.named) {
         const spec = p.type ? findDevice(p.type) : null;
@@ -217,13 +226,14 @@ export class GkcRunner {
         if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
         const there = placedAt.get(this.posKey(p));
         if (there) there.names.push(lower);
-        else placedAt.set(this.posKey(p), { names: [lower], type: spec ? spec.name : null, label: name });
+        else standsAt(this.posKey(p), { x: p.x, y: p.y, ...(p.world ? { world: true } : {}) }, { names: [lower], type: spec ? spec.name : null, label: name });
       }
     }
     const removed = new Map(); // name(lower) → the line that removed it
     const spots = []; // every placed position, for the too-close check
     const propsPlaced = new Set();
     const propsUsedInBlocks = new Map(); // prop → where
+    const propsNamedInSettings = new Map(); // prop → where: settings that name a property
     const configured = new Set(); // name(lower) of devices that got a configuring command
     const wired = new Map(); // "from\u0000to" (lower) → { ends, where } — Gimkit keeps one wire per ordered pair
     const assumed = new Set(); // names used without being placed here: warn once each
@@ -240,7 +250,7 @@ export class GkcRunner {
     /** What to say when a command uses a name the script removed and has not placed again — or null. */
     const goneSince = (name) => {
       const lower = String(name ?? "").toLowerCase();
-      if (!removed.has(lower) || placed.has(lower)) return null;
+      if (!removed.has(lower) || placed.has(lower) || alsoMeant(name)) return null;
       const line = removed.get(lower);
       return `"${name}" was removed ${line ? `on line ${line}` : "earlier"} — place it again before this command`;
     };
@@ -253,6 +263,42 @@ export class GkcRunner {
     };
     let tiles = null; // the map's size, asked for once when a terrain command needs it
     const spotOf = (a) => ({ x: a.x, y: a.y, ...(a.world ? { world: true } : {}) });
+    const entries = () => [...placedAt.values()];
+    /** The device on a known spot that has this name (the one whose own name it is comes first). */
+    const entryNamed = (lower) => entries().find((e) => e.names[0] === lower) || entries().find((e) => e.names.includes(lower)) || null;
+    /** What the check files a named device's settings, block codes and wires under. */
+    const keyOf = (name) => {
+      const lower = String(name ?? "").toLowerCase();
+      const e = entryNamed(lower);
+      return e ? e.key : lower;
+    };
+    // Names of the devices the map itself holds (a connected or stand-in editor): a device of that
+    // NAME is what a run finds first, before anything that merely shows or holds the words.
+    const namesOnMap = new Set();
+    if (direct && this.editor) {
+      for (const d of await this.editor.devices().catch(() => [])) if (d && d.name) namesOnMap.add(String(d.name).toLowerCase());
+    }
+    const calledBy = new Map(); // words (lower) → the device a command of this script reached by them (a run remembers that)
+    /**
+     * The device a command means when NO device has that name — found the way a run finds it
+     * (find() in src/direct/actions.mjs): the Property that holds that property name, else the
+     * Text that shows those words, exactly as written. `want` ("Property" / "Text") narrows it.
+     * Returns that device's entry, { many: [entries], type } when several fit, or null.
+     * These words are not names: a later device may be called the same, and it is then the one meant.
+     */
+    function alsoMeant(name, want = null) {
+      if (!direct || name === undefined || name === null || name === "") return null;
+      const text = String(name);
+      if (namesOnMap.has(text.toLowerCase()) && !removed.has(text.toLowerCase())) return null;
+      const before = calledBy.get(text.toLowerCase());
+      if (before && placedAt.get(before.at) === before && (!want || before.type === want)) return before;
+      for (const [type, field] of [["Property", "prop"], ["Text", "words"]]) {
+        if (want && want !== type) continue;
+        const list = entries().filter((e) => e.type === type && e[field] === text);
+        if (list.length) return list.length === 1 ? list[0] : { many: list, type };
+      }
+      return null;
+    }
 
     // A name, the words of a Text or a channel must be text: say so instead of tripping over it below.
     const notText = new Set();
@@ -297,9 +343,33 @@ export class GkcRunner {
     // order, whatever way it says it — over what the map's own properties are. One command at a
     // time, the commands that ran before count as the script so far.
     const onMap = this.direct ? await this.direct.mapProperties().catch(() => null) : null;
-    const typeState = declaredPropTypes(actions, { devices: onMap ? onMap.devices : null, from: single ? copyPropTypeState(this.propState) : null });
+    // A removal by position names no device: when the spot holds one of the MAP's Property devices,
+    // say which property goes (what this script itself put on a spot the rule knows by the "at" written).
+    const forTypes = [];
+    const spotsL = new Layout({ originX: this.layout.originX, originY: this.layout.originY, gapX: this.layout.gapX, gapY: this.layout.gapY });
+    for (const a of actions) {
+      if (a && a.kind === "layout") await this.applyLayout(spotsL, a, vp);
+      let told = a;
+      if (this.direct && a && a.kind === "remove" && !a.name) {
+        try {
+          const at = Number.isFinite(a.x) && Number.isFinite(a.y) ? a : { ...a, ...(GkcRunner.locate(spotsL, a).pos || {}) };
+          const pos = Number.isFinite(at.x) && Number.isFinite(at.y) ? await this.direct.worldOf(at) : null;
+          const [there] = pos ? await this.direct.devicesAt(pos, "property") : [];
+          if (there && there.options && there.options.propertyName) told = { kind: "remove", name: there.options.propertyName };
+        } catch {
+          /* no editor view to ask: the rule goes by the "at" as written */
+        }
+      }
+      forTypes.push(told);
+    }
+    const typeState = declaredPropTypes(forTypes, { devices: onMap ? onMap.devices : null, types: onMap ? onMap.types : null, from: single ? copyPropTypeState(this.propState) : null });
     const buildTypes = resolvePropTypes(typeState, onMap ? onMap.types : null);
     const propNamesLower = new Map(); // lower → exact
+    // Block code may put a channel's name together while the game runs (broadcast "room-" + {n}):
+    // the fixed parts of the name are known, the rest can be anything.
+    const computedChannels = []; // RegExp
+    const joined = (e) => (Array.isArray(e) && e[0] === "join" ? [...joined(e[1]), ...joined(e[2])] : [e]);
+    const channelPattern = (expr) => new RegExp(`^${joined(expr).map((p) => (Array.isArray(p) && (p[0] === "text" || p[0] === "num") ? String(p[1]).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : ".*")).join("")}$`);
     const transmitted = new Map(); // channel → [where]
     const received = new Map(); // channel → [where]
     const add = (map, ch, where) => {
@@ -320,9 +390,6 @@ export class GkcRunner {
     const firstPlaced = new Map(); // name(lower) → line (0 when the action has no line)
     for (const a of actions) {
       if (a.kind === "place" && a.name && !firstPlaced.has(a.name.toLowerCase())) firstPlaced.set(a.name.toLowerCase(), a.line || 0);
-      // …and under the words a Text shows / the property a Property holds, which later lines may call it by.
-      const also = direct ? answersBy(a).toLowerCase() : "";
-      if (also && !firstPlaced.has(also)) firstPlaced.set(also, a.line || 0);
     }
     for (const a of actions) {
       const n = a.kind === "text" ? a.name || a.text : a.name;
@@ -330,7 +397,7 @@ export class GkcRunner {
     }
     /** What to say when a command names a device that the script only places further down — or null. */
     /** Does a device placed above answer to these words: a Text that shows them, a Property that holds that name? */
-    const answersAbove = (name) => [...known.values()].some((values) => values && (values.text === name || values.propertyName === name));
+    const answersAbove = (name) => !!alsoMeant(name);
     const comesLater = (name) => {
       const lower = String(name ?? "").toLowerCase();
       if (single || placed.has(lower) || !firstPlaced.has(lower) || answersAbove(name)) return null;
@@ -365,7 +432,10 @@ export class GkcRunner {
         propTypes.set(a.name, a.propertyType || "Number");
         propNamesLower.set(a.name.toLowerCase(), a.name);
       }
-      if (a.kind === "place" && a.deviceType === "Property" && a.name && !propNamesLower.has(a.name.toLowerCase())) propNamesLower.set(a.name.toLowerCase(), a.name);
+      if (a.kind === "place" && a.deviceType === "Property") {
+        const held = answersBy(a) || a.name || "";
+        if (held && !propNamesLower.has(held.toLowerCase())) propNamesLower.set(held.toLowerCase(), held);
+      }
       if (a.kind === "button" && a.channel) add(transmitted, a.channel, `${tag(a)}button "${a.name}"`);
       if (a.kind === "trigger" && a.channel) add(received, a.channel, `${tag(a)}trigger "${a.name}"`);
       if (a.kind === "place") channelsFromOptions(a, a.deviceType, `${tag(a)}${a.deviceType}${a.name ? ` "${a.name}"` : ""}`);
@@ -376,6 +446,7 @@ export class GkcRunner {
         try {
           const lint = lintProgram(parseProgram(a.ast || a.program, { lint: false }), { appended: a.clear === false });
           for (const ch of lint.channelsBroadcast) add(transmitted, ch, `${tag(a)}blocks "${a.name}"`);
+          for (const expr of lint.computedBroadcasts || []) computedChannels.push(channelPattern(expr));
         } catch {
           /* reported below */
         }
@@ -383,12 +454,13 @@ export class GkcRunner {
     }
     /** Check option labels and values against the device's real options. */
     const known = new Map(); // device name → option values this script has given it so far
-    const checkOptions = (a, typeName, label) => {
+    const checkOptions = (a, typeName, label, entry = null) => {
       const spec = typeName ? findDevice(typeName) : null;
       if (!spec) return;
+      const fileUnder = entry ? entry.key : a.name ? keyOf(a.name) : "";
       // Resolve each label the way the driver does: with the device's other values, so that of
       // several options sharing a label (a Property's three "Default Value"s) the visible one is meant.
-      const values = { ...defaultOptions(spec), ...(known.get(String(a.name || "").toLowerCase()) || {}) };
+      const values = { ...defaultOptions(spec), ...(known.get(fileUnder) || {}) };
       const pairs = optionPairs(a);
       const setBy = new Map(); // option key → the name this command used for it
       // Same order as the driver: a label several options share is resolved after the others of the set.
@@ -403,12 +475,23 @@ export class GkcRunner {
           const written = LITERAL_OPTION_TYPES.has(option.type) && a.raw && typeof a.raw[name] === "string" ? a.raw[name] : value;
           const stored = coerceOptionValue(spec, option, written);
           if (stored !== undefined) values[option.key] = stored;
+          // A setting that names a property (a leaderboard's Score Property, a Counter's Property To
+          // Update): the property has to exist under exactly that name, as in block code.
+          if (option.kind === "property" && !(spec.name === "Property" && option.key === "propertyName") && typeof stored === "string" && stored) {
+            const exact = propNamesLower.get(stored.toLowerCase());
+            if (exact && exact !== stored) errors.push(`${tag(a)}${label}: "${option.label}" names the property "${stored}", which does not match "${exact}" — Gimkit property names are case-sensitive`);
+            else if (!propsNamedInSettings.has(stored)) propsNamedInSettings.set(stored, `${tag(a)}${label}: "${option.label}"`);
+          }
         } catch (err) {
           // The click driver matches sidebar labels loosely, so there this is only a warning.
           (direct ? errors : warnings).push(`${tag(a)}${label}: ${err.message}`);
         }
       }
-      if (a.name) known.set(String(a.name).toLowerCase(), values);
+      if (fileUnder) known.set(fileUnder, values);
+      // What the device shows / holds from now on (a run finds it by that, too).
+      const device = entry || (a.name ? entryNamed(String(a.name).toLowerCase()) : null);
+      if (device && spec.name === "Text" && setBy.has("text") && typeof values.text === "string") device.words = values.text;
+      if (device && spec.name === "Property" && setBy.has("propertyName") && typeof values.propertyName === "string") device.prop = values.propertyName;
     };
 
     for (const raw of actions) {
@@ -453,6 +536,22 @@ export class GkcRunner {
         }
       }
       const saysWhere = a.at != null && a.at !== "" && Number.isFinite(a.x) && Number.isFinite(a.y);
+      // No device of that name: the Property that holds it, the Text that shows it (as a run finds them).
+      let via = null;
+      if (direct && a.name && ["property", "option", "blocks", "remove", "read"].includes(a.kind)) {
+        const real = placed.get(a.name.toLowerCase());
+        const want = a.kind === "property" ? "Property" : null;
+        if (!real || (want && real.type && real.type !== want)) {
+          const found = alsoMeant(a.name, want);
+          via = found && found.many ? (saysWhere ? found.many.find((e) => e.at === this.posKey(a)) || null : null) : found;
+          if (found && found.many && !via) {
+            errors.push(`${tag(a)}${label}: ${found.many.length} devices ${found.type === "Text" ? "show the text" : "hold the property"} "${a.name}" — give each a different name, or add "at <position>" to say which one`);
+            continue;
+          }
+          if (via) calledBy.set(a.name.toLowerCase(), via);
+        }
+      }
+      const fileUnder = via ? via.key : a.name ? keyOf(a.name) : "";
       if (!direct && !single && ["property", "button", "trigger", "text", "option", "blocks"].includes(a.kind) && Number.isFinite(a.x) && Number.isFinite(a.y) && !placedAt.has(this.posKey(a)) && !emptySpots.has(this.posKey(a))) {
         emptySpots.add(this.posKey(a));
         const type = (KIND_DEVICE[a.kind] || "device").toLowerCase();
@@ -462,7 +561,7 @@ export class GkcRunner {
       // device is found by its name. The same words at another position are another Text, so a
       // text command is left out here.
       if (direct && saysWhere && a.name && POSITIONAL.includes(a.kind) && !["place", "text"].includes(a.kind)) {
-        const known = L.lookup(a.name);
+        const known = via ? via.spot : L.lookup(a.name);
         if (known && this.posKey(known) !== this.posKey(a)) {
           const given = typeof a.at === "string" ? `"at ${a.at}"` : "the position given here";
           warnings.push(`${tag(a)}${label}: "${a.name}" is already placed at ${known.world ? "world " : ""}(${known.x},${known.y}), so ${given} is ignored — a device is found by its name, and only "place" moves it`);
@@ -482,7 +581,10 @@ export class GkcRunner {
           if (near && (!direct || !a.name || !near.name)) warnings.push(`${tag(a)}${label}: only ${Math.abs(near.x - a.x)},${Math.abs(near.y - a.y)} px from "${near.label}" — devices this close cannot be told apart by position; spread them out${direct ? " or name both" : ""}`);
         }
         spots.push({ x: a.x, y: a.y, world: a.world, name: a.name, label: a.name || a.deviceType });
-        if (!itself) placedAt.set(key, { names: a.name ? [a.name.toLowerCase()] : [], type: a.deviceType, label: a.name || a.deviceType, counted: true });
+        if (!itself) standsAt(key, spotOf(a), { names: a.name ? [a.name.toLowerCase()] : [], type: a.deviceType, label: a.name || a.deviceType, counted: true });
+        const there = placedAt.get(key);
+        // A new Property holds the property of its own name until a setting says another.
+        if (!itself && a.deviceType === "Property" && a.name) there.prop = a.name;
         const spec = findDevice(a.deviceType);
         if (!spec) {
           const near = suggestDevices(a.deviceType);
@@ -500,68 +602,70 @@ export class GkcRunner {
           if (direct && spec.id === "prop" && !optionPairs(a).some(([k]) => /^prop( ?(name|id))?$/i.test(String(k)))) {
             errors.push(`${tag(a)}${label}: a Prop needs to know which prop — add { Prop = <prop name> } ("gkc props <words>" searches them)`);
           }
-          checkOptions(a, spec.name, label);
-          if (optionPairs(a).length && a.name) configured.add(a.name.toLowerCase());
+          // (A Text also answers to the words it shows, a Property to the property it holds — the
+          // check notes both on the device, so that a later command may call it by them, as a run does.)
+          checkOptions(a, spec.name, label, there);
+          if (optionPairs(a).length) configured.add(there.key);
         }
         if (a.name) {
           const lower = a.name.toLowerCase();
-          if (placed.has(lower) && !placed.get(lower).known) errors.push(`${tag(a)}duplicate device name "${a.name}" — later commands by name would hit the wrong device`);
+          if (placed.has(lower) && !placed.get(lower).known) {
+            const first = placed.get(lower);
+            const holder = `${first.type ? `the ${first.type}` : "the device"} "${first.name}"${first.line ? ` on line ${first.line}` : ""}`;
+            const why = first.type === "Property" && a.deviceType !== "Property" ? " (a property's name is a device name too, and names ignore capitals — call this one something else)" : first.name !== a.name ? " (names ignore capitals)" : "";
+            errors.push(`${tag(a)}duplicate device name "${a.name}" — ${holder} already has it${why}; later commands by name would hit the wrong device`);
+          }
           placed.set(lower, { type: a.deviceType, name: a.name, line: a.line });
           L.remember(a.name, spotOf(a), a.deviceType);
-          if (a.deviceType === "Property") propsPlaced.add(lower);
         }
-        // A Text also answers to the words it shows, a Property to the property it holds: a later
-        // command may call the device by them, as a run finds it (a device of that NAME comes first).
-        const also = direct && spec ? answersBy(a) : "";
-        const there = placedAt.get(key);
-        if (there && a.deviceType === "Text" && also) there.words = also;
-        if (also && there && !placed.has(also.toLowerCase())) {
-          const lowerAlso = also.toLowerCase();
-          placed.set(lowerAlso, { type: a.deviceType, name: also, line: a.line, alias: true });
-          if (!there.names.includes(lowerAlso)) there.names.push(lowerAlso);
-          if (!L.lookup(also)) L.remember(also, spotOf(a), a.deviceType);
-          if (a.deviceType === "Property") propsPlaced.add(a.name ? a.name.toLowerCase() : lowerAlso);
-          configured.add(lowerAlso);
-        }
+        if (a.deviceType === "Property" && there.prop) propsPlaced.add(there.prop.toLowerCase());
+        else if (a.deviceType === "Property" && a.name) propsPlaced.add(a.name.toLowerCase());
       }
       // What the script removes is gone for the rest of it: its spot and its name are free again,
       // and so is the memory of the device, its block codes and its wires.
       if (a.kind === "remove") {
-        // (The name itself is gone — unless another device on a known spot still answers to it; see below.)
-        const gone = new Set(a.name ? [a.name.toLowerCase()] : []);
-        const freed = new Set();
+        // A name takes ONE device, as a run does: the one whose own name it is, else the one that
+        // holds / shows those words. A name another device on a known spot still has stays placed.
+        const lowerName = a.name ? a.name.toLowerCase() : null;
         const key = Number.isFinite(a.x) && Number.isFinite(a.y) ? this.posKey(a) : null;
-        // A name takes ONE device, as a run does: the one whose own name it is, else the first that
-        // answers to it (the words a Text shows). What another device still answers to stays placed.
-        let targets = [...placedAt].filter(([k, there]) => (a.name ? there.names.includes(a.name.toLowerCase()) : k === key));
-        if (a.name && targets.length > 1) targets = [targets.find(([, there]) => there.names[0] === a.name.toLowerCase()) || targets[0]];
-        for (const [k, there] of targets) {
-          placedAt.delete(k);
-          for (const n of there.names) {
-            if ([...placedAt.values()].some((other) => other.names.includes(n))) gone.delete(n);
-            else gone.add(n);
-          }
-          const spec = there.counted && there.type ? findDevice(there.type) : null;
+        const target = a.name ? via || (placed.has(lowerName) ? entryNamed(lowerName) : null) : placedAt.get(key) || null;
+        const goneNames = new Set(); // names nothing answers to any more
+        const goneKeys = new Set(); // what the removed device's settings, block codes and wires were filed under
+        if (target) {
+          placedAt.delete(target.at);
+          for (const n of target.names) if (!entries().some((other) => other.names.includes(n))) goneNames.add(n);
+          goneKeys.add(target.key);
+          const spec = target.counted && target.type ? findDevice(target.type) : null;
           const n = spec ? typeCounts.get(spec.name) || 0 : 0;
           if (n > 0) {
             memory -= n > 1 ? deviceMemory(spec).next : deviceMemory(spec).first;
             typeCounts.set(spec.name, n - 1);
           }
-          placedAt.delete(k);
-          freed.add(k);
+          for (let i = spots.length - 1; i >= 0; i -= 1) if (this.posKey(spots[i]) === target.at) spots.splice(i, 1);
         }
-        for (let i = spots.length - 1; i >= 0; i -= 1) if (freed.has(this.posKey(spots[i]))) spots.splice(i, 1);
-        for (const n of gone) {
-          if (gridsOn.has(n)) memory -= gridsOn.get(n).size * (cat.costs.codeGrid || 0);
-          gridsOn.delete(n);
+        // The name the command used is gone for the rest of the script (also when the device was
+        // not placed by it) — unless another device still has that name.
+        if (lowerName && !(target && !via && !goneNames.has(lowerName))) {
+          goneNames.add(lowerName);
+          if (!target) goneKeys.add(lowerName);
+        }
+        for (const k of goneKeys) {
+          if (gridsOn.has(k)) memory -= gridsOn.get(k).size * (cat.costs.codeGrid || 0);
+          gridsOn.delete(k);
           for (const pair of [...wired.keys()]) {
-            if (!pair.split("\u0000").includes(n)) continue;
+            if (!pair.split("\u0000").includes(k)) continue;
             memory -= cat.costs.wire || 0;
             wired.delete(pair);
           }
+          known.delete(k);
+          configured.delete(k);
+          for (const codeKey of [...blocksOn.keys()]) if (codeKey.startsWith(`${k}|`)) blocksOn.delete(codeKey);
+          for (const codeKey of [...varsOn.keys()]) if (codeKey.startsWith(`${k}|`)) varsOn.delete(codeKey);
+        }
+        for (const n of goneNames) {
           placed.delete(n);
-          known.delete(n);
           assumed.delete(n);
+          calledBy.delete(n);
           L.forget(n);
           removed.set(n, a.line || 0);
         }
@@ -569,7 +673,7 @@ export class GkcRunner {
       // Direct driver: a configuring command that says where (`property score = 0 at r0c1`)
       // places the device when nothing is there yet.
       const implicitName = a.kind === "text" ? a.name || a.text : a.name;
-      if (direct && KIND_DEVICE[a.kind] && implicitName && saysWhere) {
+      if (direct && KIND_DEVICE[a.kind] && implicitName && saysWhere && !via) {
         const spec = findDevice(KIND_DEVICE[a.kind]);
         const lowerName = implicitName.toLowerCase();
         const key = this.posKey(a);
@@ -601,6 +705,7 @@ export class GkcRunner {
             if (!single && taken.words !== a.text) warnings.push(`${tag(a)}${label}: Text${taken.names.length ? ` "${taken.label}"` : ""} is already at (${a.x},${a.y}), so that Text now shows these words — a second Text needs a position of its own`);
             taken.words = a.text;
             // The Text that stands there has its words now: it is set up, under every name it answers to.
+            configured.add(taken.key);
             for (const n of taken.names) configured.add(n);
             if (!taken.names.includes(lowerName)) taken.names.push(lowerName);
             noteName("Text");
@@ -616,7 +721,7 @@ export class GkcRunner {
           const outside = await outsideMap(a);
           if (outside) errors.push(`${tag(a)}${label}: ${outside}`);
           if (implicitName.length > 64 && !isText) errors.push(`${tag(a)}${label}: the name is ${implicitName.length} characters; Gimkit allows 64`);
-          placedAt.set(key, { names: [lowerName], type: spec.name, label: implicitName, counted: true, ...(isText ? { words: a.text } : {}) });
+          standsAt(key, spotOf(a), { names: [lowerName], type: spec.name, label: implicitName, counted: true, ...(isText ? { words: a.text } : {}), ...(a.kind === "property" ? { prop: a.name } : {}) });
           spots.push({ x: a.x, y: a.y, world: a.world, name: implicitName, label: implicitName });
           if (!placed.has(lowerName)) L.remember(implicitName, spotOf(a), spec.name);
           noteName(spec.name);
@@ -625,11 +730,26 @@ export class GkcRunner {
       if (a.kind === "text" && a.text) {
         const textName = (a.name || a.text).toLowerCase();
         // (A Text placed above that shows these words is the one meant: nothing to remark.)
-        if (direct && a.at == null && !placed.has(textName) && !placed.has(a.text.toLowerCase()) && !assumed.has(textName) && !answersAbove(a.text)) {
-          assumed.add(textName);
-          const gone = goneSince(a.name || a.text);
-          if (gone) errors.push(`${tag(a)}${label}: ${gone}`);
-          else notPlacedYet(a, label, a.name || a.text, ' (add "at <position>" to place it)');
+        let shown = null; // the Text this command means, when it is on a known spot
+        if (direct && a.at == null) {
+          if (placed.has(textName)) shown = entryNamed(textName);
+          else if (placed.has(a.text.toLowerCase())) shown = entryNamed(a.text.toLowerCase());
+          else {
+            const found = (a.name && alsoMeant(a.name, "Text")) || alsoMeant(a.text, "Text");
+            if (found && found.many) errors.push(`${tag(a)}${label}: ${found.many.length} devices show the text "${a.name || a.text}" — give each a different name, or add "at <position>" to say which one`);
+            else shown = found;
+            if (shown) calledBy.set(textName, shown);
+            else if (!found && !assumed.has(textName)) {
+              assumed.add(textName);
+              const gone = goneSince(a.name || a.text);
+              if (gone) errors.push(`${tag(a)}${label}: ${gone}`);
+              else notPlacedYet(a, label, a.name || a.text, ' (add "at <position>" to place it)');
+            }
+          }
+        }
+        if (shown && shown.type === "Text") {
+          shown.words = a.text;
+          configured.add(shown.key);
         }
         if (Number.isFinite(a.x) && !placed.has(a.text.toLowerCase()) && !L.lookup(a.text)) L.remember(a.text, spotOf(a), "Text");
         // The Text on that spot answers to its words as well as to its name.
@@ -640,8 +760,11 @@ export class GkcRunner {
       }
       if (["property", "button", "trigger", "blocks", "option"].includes(a.kind) && a.name) {
         const want = KIND_DEVICE[a.kind] || null;
-        const got = placed.get(a.name.toLowerCase())?.type;
-        if (got && want && got !== want) errors.push(`${tag(a)}${label}: "${a.name}" was placed as a ${got}, not a ${want}`);
+        const got = via ? via.type : placed.get(a.name.toLowerCase())?.type;
+        if (got && want && got !== want) {
+          const hint = a.kind === "property" ? ` — a property's name is a device name too (names ignore capitals): give the ${got} another name, for example "${a.name} ${got === "Text" ? "Sign" : got}"` : "";
+          errors.push(`${tag(a)}${label}: "${a.name}" was placed as a ${got}, not a ${want}${hint}`);
+        }
         // With the direct driver a position only says where a property, button, trigger or text
         // goes when it is new; `option` and `blocks` find their device by its name, wherever it is.
         const byName = a.at == null || (direct && !KIND_DEVICE[a.kind]);
@@ -661,8 +784,13 @@ export class GkcRunner {
           assumed.add(a.name.toLowerCase());
           notPlacedYet(a, label, a.name, KIND_DEVICE[a.kind] ? ' (add "at <position>" to place it)' : "");
         }
-        if (a.kind === "property") propsPlaced.add(a.name.toLowerCase());
-        configured.add(a.name.toLowerCase());
+        if (a.kind === "property") {
+          propsPlaced.add(a.name.toLowerCase());
+          // A property line makes its device hold the property of that name.
+          const device = via || entryNamed(a.name.toLowerCase());
+          if (device && device.type === "Property") device.prop = a.name;
+        }
+        configured.add(fileUnder);
       }
       if (["button", "trigger", "text"].includes(a.kind)) checkOptions(a, KIND_DEVICE[a.kind], label);
       if (direct && ["button", "trigger", "text"].includes(a.kind)) {
@@ -678,8 +806,7 @@ export class GkcRunner {
         }
       }
       if (a.kind === "trigger" && a.name && a.channel) {
-        const lowerName = a.name.toLowerCase();
-        known.set(lowerName, { ...(known.get(lowerName) || defaultOptions(findDevice("trigger"))), triggerWhenReceivingOnChannel: a.channel });
+        known.set(fileUnder, { ...(known.get(fileUnder) || defaultOptions(findDevice("trigger"))), triggerWhenReceivingOnChannel: a.channel });
       }
       // A Property's default goes through the same rules as any option (a Number is kept in whole steps).
       if (a.kind === "property" && direct && a.default !== undefined && a.default !== null) {
@@ -695,10 +822,10 @@ export class GkcRunner {
         }
       }
       if (a.kind === "option") {
-        const got = placed.get(String(a.name || "").toLowerCase())?.type;
+        const got = via ? via.type : placed.get(String(a.name || "").toLowerCase())?.type;
         // The click driver types a text box's words as written: it has to know which device this is.
         if (got && !raw.deviceType) raw.deviceType = got;
-        if (got) checkOptions(a, got, label);
+        if (got) checkOptions(a, got, label, via);
         else if (direct && /^map( options| settings)?$/i.test(String(a.name || ""))) checkOptions(a, "mapOptions", label);
       }
       if (a.kind === "property" && a.name) {
@@ -767,17 +894,23 @@ export class GkcRunner {
         }
       }
       if (a.kind === "wire" || a.kind === "unwire") {
-        const from = placed.get(String(a.from).toLowerCase());
-        const to = placed.get(String(a.to).toLowerCase());
+        const endOf = (name) => {
+          const real = placed.get(String(name).toLowerCase());
+          if (real) return { type: real.type, key: keyOf(name) };
+          const found = alsoMeant(name);
+          return found && !found.many ? { type: found.type, key: found.key } : null;
+        };
+        const from = endOf(a.from);
+        const to = endOf(a.to);
         for (const [end, info] of [[a.from, from], [a.to, to]]) {
           const gone = info ? null : goneSince(end);
           if (gone) errors.push(`${tag(a)}${label}: ${gone}`);
           else if (!info) notPlacedYet(a, label, end);
-          else configured.add(String(end).toLowerCase());
+          else configured.add(info.key);
         }
         const fs_ = from && findDevice(from.type);
         const ts_ = to && findDevice(to.type);
-        const pair = `${String(a.from).toLowerCase()}\u0000${String(a.to).toLowerCase()}`;
+        const pair = `${from ? from.key : String(a.from).toLowerCase()}\u0000${to ? to.key : String(a.to).toLowerCase()}`;
         if (a.kind === "unwire") {
           // Connections named on an unwire must be ones the two devices have — and the ones the
           // wire between them uses, or the run removes nothing and says so.
@@ -830,7 +963,7 @@ export class GkcRunner {
           errors.push(`${tag(a)}blocks "${a.name}": ${err.message}`);
           continue;
         }
-        const devType = placed.get((a.name || "").toLowerCase())?.type;
+        const devType = via ? via.type : placed.get((a.name || "").toLowerCase())?.type;
         const spec = devType ? findDevice(devType) : null;
         raw.ast = prog; // typed AST (text-property `+` → join) is what the executor builds
         raw.propTypes = buildTypes;
@@ -849,7 +982,7 @@ export class GkcRunner {
             }
           }
         }
-        const codeKey = `${String(a.name || "").toLowerCase()}|${eventOf}`;
+        const codeKey = `${fileUnder}|${eventOf}`;
         const appended = a.clear === false;
         const lint = lintProgram(prog, { propTypes: buildTypes, device: spec ? spec.id : null, appended, known: appended ? varsOn.get(codeKey) : null });
         varsOn.set(codeKey, lint.varsSet);
@@ -882,9 +1015,9 @@ export class GkcRunner {
               // A Trigger's block code runs "when triggered"; `on <channel>` means "the channel that triggers it".
               // The channel it receives may come from a trigger command, from an option, or from
               // an earlier blocks … on <channel> (which makes the device receive that channel).
-              const lowerName = String(a.name || "").toLowerCase();
+              const lowerName = fileUnder;
               const values = known.get(lowerName) || null;
-              const trig = actions.find((x) => x.kind === "trigger" && x.channel && String(x.name || "").toLowerCase() === lowerName && x.channel !== a.event.channel);
+              const trig = actions.find((x) => x.kind === "trigger" && x.channel && String(x.name || "").toLowerCase() === String(a.name || "").toLowerCase() && x.channel !== a.event.channel);
               const current = (values && values.triggerWhenReceivingOnChannel) || (trig ? trig.channel : "");
               if (current && current !== a.event.channel) {
                 errors.push(`${tag(a)}blocks "${a.name}" runs on channel "${a.event.channel}" but the ${spec.name} receives "${current}" — a ${spec.name} has one block code (it runs when the ${spec.name} is triggered); use the same channel, or another ${spec.name} for "${a.event.channel}"`);
@@ -902,10 +1035,15 @@ export class GkcRunner {
               }
             }
             if (eventKey) {
-              const key = (a.name || "").toLowerCase();
-              if (!gridsOn.has(key)) gridsOn.set(key, new Set());
-              if (!gridsOn.get(key).has(eventKey)) memory += cat.costs.codeGrid || 0;
-              gridsOn.get(key).add(eventKey);
+              const key = fileUnder;
+              if (!gridsOn.has(key)) gridsOn.set(key, new Map());
+              // The same event written again by this script: the new code replaces the old (append adds to it).
+              const earlier = gridsOn.get(key).get(eventKey);
+              if (earlier !== undefined && a.clear !== false && !single) {
+                warnings.push(`${tag(a)}blocks "${a.name}" writes this device's block code for the same event again — it replaces the block code ${earlier ? `of line ${earlier}` : "written above"}, it does not add to it (one event has one block code; put the rest in the same blocks { … }, or on a second Trigger)`);
+              }
+              if (earlier === undefined) memory += cat.costs.codeGrid || 0;
+              gridsOn.get(key).set(eventKey, a.line || 0);
               const max = cat.limits.codeGridsPerDevice || 6;
               if (gridsOn.get(key).size === max + 1) errors.push(`${tag(a)}blocks "${a.name}": this is block code number ${max + 1} on one device; Gimkit allows ${max}`);
             }
@@ -917,6 +1055,9 @@ export class GkcRunner {
     }
     for (const [p, where] of propsUsedInBlocks) {
       if (!propsPlaced.has(p.toLowerCase())) warnings.push(`${where} uses property {${p}} but no "property ${p} = ..." exists in this script — Gimkit needs a Property device with exactly that name`);
+    }
+    for (const [p, where] of propsNamedInSettings) {
+      if (!propsPlaced.has(p.toLowerCase()) && !propsUsedInBlocks.has(p)) warnings.push(`${where} names the property "${p}" but no "property ${p} = ..." exists in this script — Gimkit needs a Property device with exactly that name`);
     }
 
     // Channel graph: every transmitted channel should be received, and vice versa; catch case-only typos.
@@ -933,6 +1074,8 @@ export class GkcRunner {
       if (transmitted.has(ch)) continue;
       const other = sendLower.get(ch.toLowerCase());
       if (other) warnings.push(`${wheres[0]} receives "${ch}" but the transmitter spells it "${other}" — Gimkit channels are case-sensitive`);
+      // (Block code of this script sends a channel whose name it puts together, and this name fits it.)
+      else if (computedChannels.some((re) => re.test(ch))) continue;
       else warnings.push(`${wheres[0]} receives "${ch}" but nothing in this script transmits it (ok if a Lifecycle/other device fires it)`);
     }
 
@@ -943,7 +1086,7 @@ export class GkcRunner {
     if (cat.maxMemory && memory > cat.maxMemory) errors.push(`This script needs about ${memory.toLocaleString("en-US")} map memory; a map has ${cat.maxMemory.toLocaleString("en-US")}${gridsOn.size ? ` (each block code costs ${cat.costs.codeGrid})` : painted.size ? ` (a floor tile costs ${cat.costs.nonCollidingTile}, a wall tile ${cat.costs.collidingTile})` : ""}`);
     else if (cat.maxMemory && memory > cat.maxMemory * 0.8) warnings.push(`This script uses about ${memory.toLocaleString("en-US")} of the map's ${cat.maxMemory.toLocaleString("en-US")} memory`);
     for (const [lower, info] of placed) {
-      if (configured.has(lower) || info.alias) continue;
+      if (configured.has(lower) || configured.has(keyOf(lower))) continue;
       if (["Property", "Button", "Trigger", "Text"].includes(info.type)) {
         const how = { Property: `property ${info.name} = 0`, Button: `button "${info.name}" transmits <channel>`, Trigger: `trigger "${info.name}" receives <channel>`, Text: `text "${info.name}"` }[info.type];
         warnings.push(`${info.line ? `[line ${info.line}] ` : ""}${info.type} "${info.name}" is placed but never configured — add: ${how}`);
@@ -1084,9 +1227,9 @@ export class GkcRunner {
     }
     const r = { ok: !!last?.ok, action: a, ...rest, ms: Date.now() - t0, attempts: used };
     this.results.push(r);
-    // What this command said about a property's type counts for the commands after it (the driver does the
-    // same for its own state, which is this one; saying it twice changes nothing).
-    if (r.ok) stepPropTypes(this.propState, a);
+    // What this command said about a property's type counts for the commands after it (the direct
+    // driver does that for its own state, which is this one).
+    if (r.ok && !direct) stepPropTypes(this.propState, a);
     if (r.ok && this.verbose) log(`  ✓ ${a.kind} ok${r.detail ? ` (${r.detail})` : ""} [${r.ms < 1000 ? `${r.ms}ms` : `${(r.ms / 1000).toFixed(1)}s`}${used > 1 ? `, ${used} attempts` : ""}]`);
     // What a read found is the point of the command: show it.
     if (r.ok && Array.isArray(r.lines)) {
@@ -1194,9 +1337,21 @@ export class GkcRunner {
     }
     // Gimkit keeps a change only once the map is saved (docs/PROTOCOL.md section 9): save what
     // this run did now, instead of counting on the session being closed properly later.
-    if (live && this.save && save !== false && this.direct && !this.rehearsal && this.editor.sent > sentBefore && this.results.some((r) => r.ok && CHANGES_MAP.has(r.action?.kind))) {
-      const saved = await this.editor.save().then(() => true, () => false);
-      if (!saved) this.warnings.push("The map could not be saved at the end of the run — run \"gkc save\" before leaving the editor");
+    // (this.editor.unsaved: an earlier run on this editor built something and could not save it.)
+    this.saved = null; // true: saved now; false: it should have been and was not; null: there was nothing to save
+    const changed = this.editor && this.editor.sent > sentBefore && this.results.some((r) => r.ok && CHANGES_MAP.has(r.action?.kind));
+    if (live && this.save && save !== false && this.direct && !this.rehearsal && (changed || this.editor.unsaved)) {
+      // Only a map that is being edited is saved: not while a game runs on it (as leaving the
+      // editor does it), and not without a connection.
+      const s = await this.editor.status().catch(() => null);
+      const why = s && typeof s.phase === "string" && s.phase !== "preGame" ? `a game is running on it ("${s.phase}")` : s && (s.connection === "lost" || s.connection === "reconnecting" || s.offline === true) ? "the editor has no connection to Gimkit" : null;
+      this.saved = why ? false : await this.editor.save().then(() => true, () => false);
+      this.editor.unsaved = !this.saved;
+      if (!this.saved) {
+        const w = `The map was built but NOT saved${why ? ` — ${why}` : " — the save could not be sent"}. Save it before leaving the editor: run "gkc save", or press Build again in the build menu`;
+        this.warnings.push(w);
+        if (this.verbose) log(`  ! ${w}`);
+      }
     }
     return this.report();
   }
@@ -1230,6 +1385,7 @@ export class GkcRunner {
       skipped: skipped.length,
       failed: failed.map((r) => ({ action: safeLabel(r.action), detail: r.detail || null })),
       warnings: [...new Set(this.warnings)],
+      ...(this.saved === true || this.saved === false ? { saved: this.saved } : {}),
       devices: [...this.layout.named.entries()].map(([name, p]) => ({ name: this.layout.spelling(name), ...p, ...(this.direct && this.direct.ids.has(name) ? { id: this.direct.ids.get(name) } : {}) })),
       results: this.results.map((r) => ({ ok: r.ok, skipped: !!r.skipped, action: safeLabel(r.action), detail: r.detail ?? null, ...(Array.isArray(r.lines) ? { shows: r.lines } : {}), ...(Number.isFinite(r.ms) ? { ms: r.ms, attempts: r.attempts } : {}) })),
       ...(timed.length

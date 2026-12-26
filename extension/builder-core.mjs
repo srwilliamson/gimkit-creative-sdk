@@ -7,6 +7,16 @@ import { GkcRunner } from "../src/runner.mjs";
 import { DirectEditor } from "../src/direct/editor.mjs";
 import { parseScript } from "../src/commands.mjs";
 import { specToActions, validateSpec, parseSpecText } from "../src/spec.mjs";
+import { log } from "../src/editor/config.mjs";
+
+/** Commands that drive a browser window from outside: the terminal's `gkc run` has one, the menu does not. */
+const NEEDS_A_TERMINAL = new Set(["click", "press", "screenshot"]);
+/** What to say about each such command of a script: the menu cannot do it, so nothing is built. */
+export function notInTheMenu(actions) {
+  return actions
+    .filter((a) => a && NEEDS_A_TERMINAL.has(a.kind))
+    .map((a) => `${a.line ? `[line ${a.line}] ` : a.source ? `[${a.source}] ` : ""}${a.kind} works only from a terminal (gkc run), not in the build menu — take this line out`);
+}
 
 /** The commands of a `.gkc` script, or of a JSON map when the text is a JSON object. */
 export function readActions(text) {
@@ -30,7 +40,14 @@ export function readActions(text) {
 export function createBuilder({ bridge, timeoutMs = 6000, pollMs = 30 } = {}) {
   if (!bridge || typeof bridge.call !== "function") throw new TypeError("createBuilder needs a bridge to the editor");
   const editor = () => new DirectEditor(bridge, { timeoutMs, pollMs });
-  const runner = (opts = {}) => new GkcRunner({ page: null, editor: editor(), mode: "direct", verbose: true, ...opts });
+  /** A runner that knows the size of the window it is in (for "layout fit"), as `gkc run` does. */
+  const runner = async (opts = {}) => {
+    const run = new GkcRunner({ page: null, editor: editor(), mode: "direct", verbose: true, ...opts });
+    const cam = await bridge.call("camera").catch(() => null);
+    if (cam && cam.screenWidth > 200 && cam.screenHeight > 200) run.viewport = { width: cam.screenWidth, height: cam.screenHeight };
+    return run;
+  };
+  let unsaved = false; // an earlier build changed the map and could not save it: the next one saves, whatever it sends
   let busy = false;
   const alone = async (work) => {
     if (busy) throw new Error("A build is still running — wait for it to finish");
@@ -65,8 +82,8 @@ export function createBuilder({ bridge, timeoutMs = 6000, pollMs = 30 } = {}) {
         } catch (err) {
           return { actions: 0, errors: [err.message], warnings: [], memory: null, unreadable: true };
         }
-        const v = await runner().validate(actions);
-        return { actions: actions.length, errors: v.errors, warnings: v.warnings, memory: v.memory ?? null };
+        const v = await (await runner()).validate(actions);
+        return { actions: actions.length, errors: [...notInTheMenu(actions), ...v.errors], warnings: v.warnings, memory: v.memory ?? null };
       });
     },
 
@@ -77,10 +94,19 @@ export function createBuilder({ bridge, timeoutMs = 6000, pollMs = 30 } = {}) {
     async build(text, { stopOnFail = false, save = true, force = false } = {}) {
       return alone(async () => {
         const actions = readActions(text);
-        const ed = editor();
-        await ed.requireEditable();
-        const run = new GkcRunner({ page: null, editor: ed, mode: "direct", verbose: true, stopOnFail, save });
-        return run.run(actions, { force, save });
+        // What the menu cannot do is said before anything is sent — a half-built map helps nobody.
+        const cannot = notInTheMenu(actions);
+        if (cannot.length) {
+          for (const e of cannot) log(`✗ validate: ${e}`);
+          log(`Validation failed with ${cannot.length} problem(s) — nothing was executed.`);
+          return { total: cannot.length, ok: 0, skipped: 0, failed: cannot.map((detail) => ({ action: "validate", detail })), warnings: [], results: [] };
+        }
+        const run = await runner({ stopOnFail, save });
+        await run.editor.requireEditable();
+        run.editor.unsaved = unsaved;
+        const report = await run.run(actions, { force, save });
+        unsaved = report.saved === false;
+        return report;
       });
     },
   };

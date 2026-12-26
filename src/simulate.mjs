@@ -1831,7 +1831,8 @@ export class GkcSim {
    * text(…) or another text function it has a warning of its own; here it had none.
    */
   noLetter(expr, value, ctx) {
-    if (value !== undefined || !Array.isArray(expr) || expr[0] !== "randomchar") return;
+    // (Only when the text really was empty: a random letter of a NUMBER is unset for another reason, said elsewhere.)
+    if (value !== undefined || !this.emptyLetter || !Array.isArray(expr) || expr[0] !== "randomchar") return;
     this.warn(`${ctx.where}: ${written(expr)} is a random letter of an empty text — no letter at all: the value is unset, and a sign shows "undefined" (measured in a test game). Check that the text is not empty first`);
   }
 
@@ -1881,6 +1882,7 @@ export class GkcSim {
           ctx.vars.set(varKey(s.name), 0); // `var X` is compiled as "set X to 0"
           break;
         case "setVar": {
+          this.emptyLetter = false;
           const value = this.evalExpr(s.expr, ctx);
           this.noLetter(s.expr, value, ctx);
           ctx.vars.set(varKey(s.name), value);
@@ -1904,6 +1906,7 @@ export class GkcSim {
           break;
         }
         case "setText": {
+          this.emptyLetter = false;
           const value = this.evalExpr(s.expr, ctx);
           this.noLetter(s.expr, value, ctx);
           this.showText(ctx, value);
