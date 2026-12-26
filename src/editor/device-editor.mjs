@@ -810,6 +810,23 @@ async function panelHeadings(page) {
     .catch(() => []);
 }
 
+/**
+ * How long a click on the map is given to open a device's panel: the two pauses (120 ms after
+ * the click, then 450 ms) that stood between the click and the one look at the page.
+ */
+const OPEN_WAIT_MS = 570;
+
+/**
+ * Click (x,y) — then 8 px below and above it — until a device panel opens there; click its
+ * "All Options" tab; and, while an action for a known kind of device runs, turn a panel of
+ * another kind away. Resolves to whether a panel is open.
+ *
+ * `anyDevice`: any device's panel counts (otherwise only a Property's). For those the page is
+ * looked at until the panel is there, instead of once after 570 ms: a panel that opens at once
+ * is used at once, and a click that opens nothing costs the same 570 ms as before. A Property
+ * panel is still given the whole 570 ms before anything is read from it — what is read next
+ * there (is its name empty?) must not come from a panel that is still being drawn.
+ */
 export async function openDeviceAt(page, x, y, { anyDevice = false } = {}) {
   await dismissDevicePanel(page);
   const vp = await getViewport(page);
@@ -821,10 +838,35 @@ export async function openDeviceAt(page, x, y, { anyDevice = false } = {}) {
     { x, y: y + 8 },
     { x, y: y - 8 },
   ]) {
-    await clickAt(page, pt.x, pt.y);
-    await page.waitForTimeout(450);
-    if (await detect(page)) {
-      await clickAllOptionsTab(page);
+    let open = false;
+    let tabDone = false;
+    if (anyDevice) {
+      await page.mouse.click(pt.x, pt.y);
+      let seenAfter = 0;
+      open = await waitUntil(
+        page,
+        async (elapsed) => {
+          seenAfter = elapsed;
+          return detect(page);
+        },
+        { timeout: OPEN_WAIT_MS, every: 75 },
+      );
+      if (open && !(await clickAllOptionsTab(page)) && seenAfter < OPEN_WAIT_MS) {
+        // The panel was there early, but no "All Options" tab was found in it. Either it has none
+        // (a Property), or it is not drawn completely yet. So this panel gets the time every
+        // panel got before — the rest of the 570 ms — and the tab one more try, before anything
+        // is read from it.
+        await page.waitForTimeout(OPEN_WAIT_MS - seenAfter);
+        await clickAllOptionsTab(page);
+      }
+      tabDone = true;
+    } else {
+      await clickAt(page, pt.x, pt.y);
+      await page.waitForTimeout(450);
+      open = await detect(page);
+    }
+    if (open) {
+      if (!tabDone) await clickAllOptionsTab(page);
       if (expected) {
         const shows = await panelHeadings(page);
         if (!headingsFit(shows, expected.labels)) {

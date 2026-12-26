@@ -64,7 +64,7 @@ export async function clickAt(page, x, y) {
  *
  * `every` is the pause between two looks. Time is counted by the clock and by the pauses
  * asked for, whichever is further on, so the wait also ends on a test page whose pauses
- * take no time at all.
+ * take no time at all. Each look is told how much of the time has passed: `test(elapsedMs)`.
  */
 export async function waitUntil(page, test, { timeout = 500, every = 50 } = {}) {
   const step = Math.max(1, every);
@@ -73,7 +73,7 @@ export async function waitUntil(page, test, { timeout = 500, every = 50 } = {}) 
   const elapsed = () => Math.max(Date.now() - started, paused);
   for (;;) {
     const lookedAt = elapsed();
-    const answer = await test();
+    const answer = await test(lookedAt);
     if (answer || lookedAt >= timeout) return answer;
     const now = elapsed();
     const left = Math.max(0, timeout - now);

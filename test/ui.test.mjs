@@ -39,6 +39,8 @@ import {
   allOptionsTabIsSelected,
   locateSteady,
   readsLikeEmpty,
+  openDeviceAt,
+  wrongDevicePanel,
   readPropertyPanel,
   openDeviceForConfigure,
   otherPropertiesAnswer,
@@ -66,6 +68,7 @@ import {
   uiSupport,
   uiBlockEvent,
   executeAction,
+  deviceExistsAt,
   optionList,
   optionProblem,
   describeAction,
@@ -1652,11 +1655,14 @@ group("ui: set, skip and re-check on a scripted device panel");
  *   openPlan  per attempt to open the device: true = it opens, false = it does not (then all open)
  *   labels    when set, the option label is "not found" and these are the labels seen
  *   marksTab  false: the page does not say which tab is selected (the driver then cannot know)
+ *   slowOpen  the panel is only seen at the look after this many looks
+ *   tabAfter  the "All Options" tab is only there after this many tries (-1: the panel has none)
+ *   headings  the headings the open panel shows (for the "is this the kind of device that is meant" check)
  */
-function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null, marksTab = true } = {}) {
+function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null, marksTab = true, slowOpen = 0, tabAfter = 0, headings = null } = {}) {
   const FIELD = { x: 1200, y: 300 };
   const HEADER = { x: 1150, y: 280 };
-  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [], looks: 0, tabClicks: 0, onAllOptions: false, waits: [] };
+  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [], looks: 0, tabClicks: 0, tabTries: 0, onAllOptions: false, waits: [], mapClicks: [], panelLooks: 0 };
   const plan = [...openPlan];
   const close = () => {
     if (!s.open) return;
@@ -1674,6 +1680,7 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
     getByRole: () => ({ first() { return this; }, count: async () => 0, click: async () => assert.fail("no role tab here") }),
     mouse: {
       async click(x, y) {
+        if (!s.open) s.mapClicks.push([x, y]);
         if (s.open && x === FIELD.x && y === FIELD.y) {
           if (kind === "switch") s.shown = s.shown === "true" ? "false" : "true";
           else s.editing = true;
@@ -1683,6 +1690,8 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
           s.opens += 1;
           s.shown = s.saved;
           s.onAllOptions = false; // a panel opens on its first tab
+          s.panelLooks = 0;
+          s.tabTries = 0;
         }
       },
     },
@@ -1702,11 +1711,12 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
       const src = String(fn);
       if (arg && typeof arg === "object" && "matcherSource" in arg) {
         // A click on the "All Options" tab.
-        if (s.open) {
-          s.tabClicks += 1;
-          s.onAllOptions = true;
-        }
-        return s.open;
+        if (!s.open) return false;
+        s.tabTries += 1;
+        if (tabAfter < 0 || s.tabTries <= tabAfter) return false; // no such tab (yet)
+        s.tabClicks += 1;
+        s.onAllOptions = true;
+        return true;
       }
       if (src.includes("aria-selected")) return marksTab && s.open && s.onAllOptions; // "is the All Options tab marked as selected?"
       if (arg && typeof arg === "object" && "pattern" in arg) {
@@ -1728,7 +1738,8 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
         s.allow = plan.length ? plan.shift() : true;
         return { width: 1500, height: 900 };
       }
-      if (src.includes("edit wire")) return s.open;
+      if (src.includes("edit wire")) return s.open && (s.panelLooks += 1) > slowOpen; // "is any device panel open"
+      if (src.includes('document.querySelectorAll("h5")')) return s.open && headings ? headings : [];
       if (src.includes("data-gkc-text-field")) return s.open ? { ...field(), tag: "TEXTAREA", value: s.shown } : { ok: false, reason: "no-panel" };
       if (src.includes("data-gkc-option-field='1'") || src.includes("data-gkc-channel-field='1'")) return s.open ? s.shown : "";
       throw unexpectedScript(fn);
@@ -1876,7 +1887,7 @@ test("an empty box and a switch that is off prove little; a word or a number pro
 test("option: after the tab no fixed pause is left — the control is looked at, and the re-check reads until it sees the value", async () => {
   const page = devicePanelPage({ saved: "0" });
   assert.equal((await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 })).ok, true);
-  const open = [120, 450, 400]; // the click on the device, the look for its panel, the All Options tab
+  const open = [400]; // the panel is there at the first look (120 + 450 ms stood here); then the All Options tab
   assert.deepEqual(page.state.waits, [
     ...open,
     50, // the control, twice at the same place (300 ms stood here)
@@ -1898,7 +1909,7 @@ test("the re-check believes an empty box or a switch that is off only after the 
   // Already empty and wanted empty: "nothing to write" is concluded at the end of the old 300 ms, not before.
   const empty = devicePanelPage({ saved: "" });
   assert.equal((await setDeviceOption(empty, device("button"), { label: "Button Message", value: "" })).unchanged, true);
-  assert.equal(sum(empty.state.waits.slice(3, -1)), 300);
+  assert.equal(sum(empty.state.waits.slice(empty.state.waits.indexOf(400) + 1, -1)), 300);
 
   const off = devicePanelPage({ saved: "true", kind: "switch" });
   assert.deepEqual([(await setDeviceOption(off, device("trigger"), { label: "Active On Game Start", value: false })).ok, off.state.saved], [true, "false"]);
@@ -1908,7 +1919,7 @@ test("the re-check believes an empty box or a switch that is off only after the 
 test("channel and text: the re-check ends at the first look that reads what was typed", async () => {
   const channel = devicePanelPage({ saved: "", kind: "autocomplete" });
   assert.equal((await configureTriggerChannel(channel, device("trigger"), "go")).ok, true);
-  const open = [120, 450, 400];
+  const open = [400]; // the panel is there at the first look; then the All Options tab
   assert.deepEqual(channel.state.waits, [
     ...open,
     50, // the channel box, twice at the same place (250 ms stood here)
@@ -1936,10 +1947,10 @@ test("channel: a channel Gimkit did not keep is still found, after the whole tim
   const r = await configureTriggerChannel(page, device("trigger"), "go");
   assert.equal(r.ok, false);
   assert.match(r.reason, /^channel-not-persisted: after reopening, the channel is ""/);
-  // First re-check: from after the second open's tab click to the Escape that follows the read.
+  // First re-check: from the second open's tab click to the third open's (the second try to write).
   const w = page.state.waits;
-  const secondOpen = w.indexOf(400, w.indexOf(400) + 1);
-  assert.equal(sum(w.slice(secondOpen + 1, secondOpen + 1 + w.slice(secondOpen + 1).findIndex((ms) => ms === 120))), 350, "200 + 150 ms, as before");
+  const tabs = w.map((ms, i) => (ms === 400 ? i : -1)).filter((i) => i >= 0);
+  assert.equal(sum(w.slice(tabs[1] + 1, tabs[2])), 350, "200 + 150 ms, as before");
 });
 
 test("channel: the same channel is left alone; one that differs only in capitals is retyped", async () => {
@@ -2008,6 +2019,71 @@ test("place on a spot that already has a device still sets its options (a re-run
   const f = await executeAction(failing, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
   assert.equal(f.ok, false);
   assert.match(f.detail, /^the device was already there, but option-Trigger Delay:option-not-persisted/);
+});
+
+// ------------------------------------------------------------------ opening a device
+group("ui: a click on a device is followed by looks at the page, not by a fixed 570 ms");
+
+test("a panel that is there at once is used at once; one that takes a moment is waited for", async () => {
+  const quick = devicePanelPage();
+  assert.equal(await deviceExistsAt(quick, 400, 300), true);
+  assert.deepEqual(quick.state.waits, [400, 250], "the All Options tab, and closing the panel again — no 120 + 450 ms before the first look");
+  assert.deepEqual(quick.state.mapClicks, [[400, 300]]);
+
+  const slow = devicePanelPage({ slowOpen: 3 });
+  assert.equal(await openDeviceAt(slow, 400, 300, { anyDevice: true }), true);
+  assert.deepEqual(slow.state.waits, [75, 75, 75, 400], "seen at the fourth look");
+  assert.deepEqual(slow.state.mapClicks, [[400, 300]], "no second click while the first is still being answered");
+});
+
+test("a spot where nothing opens costs what it cost: three clicks, 570 ms each", async () => {
+  const empty = devicePanelPage({ at: { x: 900, y: 600 } });
+  assert.equal(await deviceExistsAt(empty, 400, 300), false);
+  assert.deepEqual(empty.state.mapClicks, [[400, 300], [400, 308], [400, 292]]);
+  assert.equal(sum(empty.state.waits), 3 * 570);
+
+  // A panel that only opens for the click 8 px lower is still found, as before.
+  const low = devicePanelPage({ at: { x: 400, y: 316 } });
+  assert.equal(await deviceExistsAt(low, 400, 308), true);
+});
+
+test("a panel in which no All Options tab is found gets the whole 570 ms, and the tab a second try", async () => {
+  // A Property opened as "any device" (the check after placing one): it has no such tab.
+  const tabless = devicePanelPage({ tabAfter: -1 });
+  assert.equal(await openDeviceAt(tabless, 400, 300, { anyDevice: true }), true);
+  assert.deepEqual(tabless.state.waits, [570]);
+  assert.equal(tabless.state.tabTries, 2);
+
+  // A panel that was seen before its tab row was drawn: the tab is found at the second try.
+  const drawing = devicePanelPage({ tabAfter: 1 });
+  assert.equal(await openDeviceAt(drawing, 400, 300, { anyDevice: true }), true);
+  assert.deepEqual(drawing.state.waits, [570, 400]);
+  assert.deepEqual([drawing.state.tabClicks, drawing.state.onAllOptions], [1, true], "All Options is showing before anything is read from the panel");
+
+  // Seen only when the old time was up anyway: nothing more to wait for.
+  const late = devicePanelPage({ tabAfter: -1, slowOpen: 8 });
+  assert.equal(await openDeviceAt(late, 400, 300, { anyDevice: true }), true);
+  assert.equal(sum(late.state.waits), 570);
+});
+
+test("when only a Property is looked for, the fixed 120 ms + 450 ms stay (what is read next is its name)", async () => {
+  const page = propertyPanelPage({ saved: { name: "score", type: "Number", value: "3", scope: "global" } });
+  assert.equal(await openDeviceAt(page, 400, 300), true);
+  assert.deepEqual(page.state.waits, [120, 450]);
+});
+
+test("a panel of another kind is still turned away — after the All Options tab was clicked", async () => {
+  const page = devicePanelPage({ saved: "", kind: "autocomplete", headings: PANELS.Button });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", x: 400, y: 300 });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /^wrong-device: the panel that opens at \(400,300\) shows "Button Message"/);
+  assert.deepEqual([page.state.typed, page.state.open, page.state.saved], [[], false, ""], "nothing was typed into the Button");
+  assert.equal(page.state.tabClicks, 1, "its headings were read with the All Options tab showing");
+  assert.equal(wrongDevicePanel(), null, "forgotten once the action is over");
+
+  const right = devicePanelPage({ saved: "", kind: "autocomplete", headings: PANELS.Trigger });
+  assert.equal((await executeAction(right, { kind: "trigger", name: "T", channel: "go", x: 400, y: 300 })).ok, true);
+  assert.equal(right.state.saved, "go");
 });
 
 // ------------------------------------------------------------------ dropdowns
