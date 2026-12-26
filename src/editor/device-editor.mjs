@@ -5,10 +5,9 @@ import {
   clickAt,
   dismissDevicePanel,
   reactFindClick,
-  REACT_CLICK_FN,
 } from "./editor-actions.mjs";
 import { log, getViewport } from "./config.mjs";
-import { cfgLog, cfgLogPanel, cfgLogProbe, cfgLogSummary, probeConfigureUi, resetConfigureLog } from "./configure-log.mjs";
+import { cfgLog, cfgLogPanel, cfgLogProbe, cfgLogSummary, probeConfigureUi } from "./configure-log.mjs";
 
 const SIDEBAR_MIN_LEFT = 0.52;
 
@@ -61,6 +60,15 @@ function valuesMatch(want, got) {
   const a = parseFloat(want);
   const b = parseFloat(got);
   return !Number.isNaN(a) && !Number.isNaN(b) && Math.abs(a - b) < 1e-5;
+}
+
+/**
+ * Is the name (or channel) Gimkit shows the one that was asked for? The whole text must be
+ * the same, capitals included: Gimkit treats "Score" and "score" as two different
+ * properties and "Go" and "go" as two different channels.
+ */
+export function sameName(want, got) {
+  return String(want ?? "").trim() === String(got ?? "").trim();
 }
 
 /** Tag name vs default inputs — name is ant-select[0]; default is plain input between Type and Scope. */
@@ -154,13 +162,65 @@ async function fillPropertyName(page, panel, name) {
     await page.keyboard.press("Tab");
     await page.waitForTimeout(200);
     const readBack = (await tagPropertyFieldInputs(page)).name;
-    const ok = readBack.toLowerCase() === String(name).toLowerCase();
+    const ok = sameName(name, readBack);
     cfgLog(`  [Property Name] fill="${name}" wrote=${ok} readBack="${readBack}"`);
     return ok;
   } catch (e) {
     cfgLog(`  [Property Name] FAIL: ${e.message?.slice(0, 80) || "unknown"}`);
     return false;
   }
+}
+
+/**
+ * Make a real keystroke and a real blur happen in the Property Name box, without changing
+ * the name: delete its last character, type it again, then click the box's own label.
+ *
+ * Why: fill() puts the name in the box, but Gimkit only saves it once something real
+ * happens in the panel afterwards. Number and Text properties get that from retyping the
+ * default value (fillDefaultValue). A True/False default is a dropdown — nothing is typed,
+ * and when it already shows the wanted value nothing is clicked either — so the name was
+ * lost when the panel closed. The label click (not Tab or Enter) ends the edit the way that
+ * is known to keep exactly the typed text in Gimkit's suggestion boxes (see fillChannelField).
+ */
+async function retypeLastNameCharacter(page, panel, name) {
+  const text = String(name);
+  if (!panel) return false;
+  const tagged = await tagPropertyFieldInputs(page);
+  if (!text || !tagged.hasName || !sameName(text, tagged.name)) {
+    // Retyping one character only makes sense when the box holds the name already.
+    cfgLog(`  [Property Name] not retyping: the box shows "${tagged.name ?? ""}", not "${text}"`);
+    return false;
+  }
+  const label = await page.evaluate(() => {
+    const root = document.querySelector("[data-gkc-device-panel='1']");
+    if (!root) return null;
+    for (const h of root.querySelectorAll("h5")) {
+      if (!/^property name$/i.test((h.textContent || "").trim())) continue;
+      const r = h.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue; // hidden copy of another tab
+      return { x: r.left + Math.min(r.width, 120) / 2, y: r.top + r.height / 2 };
+    }
+    return null;
+  });
+  const input = panel.locator("[data-gkc-name-input='1']");
+  try {
+    await input.click({ force: true, timeout: FIELD_MS });
+    await page.keyboard.press("End");
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(80);
+    await page.keyboard.type([...text].pop(), { delay: 50 });
+    await page.waitForTimeout(300);
+    if (label) await page.mouse.click(label.x, label.y);
+    else await page.keyboard.press("Tab"); // no label found: leave the box the way fillPropertyName does
+    await page.waitForTimeout(500);
+  } catch (e) {
+    cfgLog(`  [Property Name] retype failed: ${e.message?.slice(0, 60)}`);
+    return false;
+  }
+  const readBack = (await tagPropertyFieldInputs(page)).name;
+  const ok = sameName(text, readBack);
+  cfgLog(`  [Property Name] retyped its last character so the panel saves (left by ${label ? "label click" : "Tab"}) readBack="${readBack}" ok=${ok}`);
+  return ok;
 }
 
 async function fillDefaultValue(page, panel, value) {
@@ -170,11 +230,10 @@ async function fillDefaultValue(page, panel, value) {
     return false;
   }
 
-  if (valuesMatch(value, prep.value)) {
-    cfgLog(`  [Default Value] already "${prep.value}"`);
-    return true;
-  }
-  if (prep.value !== "") cfgLog(`  [Default Value] replacing "${prep.value}" with ${value}`);
+  // Even when it already matches, type it for real: Gimkit only saves the (filled) name
+  // once a real keystroke + blur happens in the panel.
+  if (valuesMatch(value, prep.value)) cfgLog(`  [Default Value] already "${prep.value}", retyping so the panel saves`);
+  else if (prep.value !== "") cfgLog(`  [Default Value] replacing "${prep.value}" with ${value}`);
 
   const str = String(value);
   const input = panel.locator("[data-gkc-default-input='1']");
@@ -373,74 +432,6 @@ async function setLabeledSelect(page, panel, labelText, optionText, idxOverride 
   return false;
 }
 
-async function setSelectInPanel(panel, page, index, optionText) {
-  const labels = ["Property Type", "Property Scope"];
-  const label = labels[index];
-  if (!label) return false;
-  return setLabeledSelect(page, panel, label, optionText);
-}
-
-async function fillInputInPanel(page, panel, index, value) {
-  const labels = ["Property Name", "Default Value"];
-  const label = labels[index];
-  if (!label) return false;
-  return fillLabeledInput(page, panel, label, value);
-}
-
-/** Open a labeled dropdown row inside the device sidebar only. */
-async function openSidebarDropdown(page, rowLabelPattern) {
-  const pattern = rowLabelPattern.source || rowLabelPattern;
-  return page.evaluate(
-    ({ minLeft, rowLabel }) => {
-      const panels = [...document.querySelectorAll("div, aside, section")].filter((d) => {
-        const r = d.getBoundingClientRect();
-        return r.left > innerWidth * minLeft && r.width > 220 && r.height > 280;
-      });
-      const sb = panels[0];
-      if (!sb) return false;
-      const re = new RegExp(rowLabel, "i");
-      let best = null;
-      let bestArea = Infinity;
-      for (const row of sb.querySelectorAll("div, section, label, span, p")) {
-        const txt = (row.innerText || "").trim();
-        if (!txt || txt.length > 70) continue;
-        if (!re.test(txt)) continue;
-        if (/property scope/i.test(txt) && /property type/i.test(rowLabel)) continue;
-        const sel =
-          row.querySelector(".ant-select-selector, .ant-select, [role='combobox']") ||
-          row.parentElement?.querySelector(".ant-select-selector, .ant-select, [role='combobox']") ||
-          row.closest("div")?.querySelector(".ant-select-selector, .ant-select, [role='combobox']");
-        if (!sel) continue;
-        const r = sel.getBoundingClientRect();
-        const area = r.width * r.height;
-        if (area > 0 && area < bestArea) {
-          best = sel;
-          bestArea = area;
-        }
-      }
-      if (!best) return false;
-      best.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-      best.click();
-      return true;
-    },
-    { minLeft: SIDEBAR_MIN_LEFT, rowLabel: pattern },
-  );
-}
-
-async function selectSidebarDropdown(page, rowLabelPattern, optionText) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const opened = await openSidebarDropdown(page, rowLabelPattern);
-    if (!opened) {
-      await page.waitForTimeout(300);
-      continue;
-    }
-    if (await pickDropdownOption(page, optionText)) return true;
-    await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(200);
-  }
-  return false;
-}
-
 async function readPropertyPanel(page) {
   const panel = await getDevicePanel(page, { silent: true });
   if (!panel) return { ok: false };
@@ -482,12 +473,27 @@ async function isAnyDevicePanelOpen(page) {
   });
 }
 
+/**
+ * Click the open panel's "All Options" tab, when it has one. Resolves to whether a tab was
+ * clicked.
+ *
+ * A Property panel has no such tab. Asking Playwright to click one made it wait its whole
+ * 2 s timeout for an element that never comes — four times per `property` command. So the
+ * fallback first asks how many such tabs exist (answered at once) and, when there is none,
+ * returns straight away without the settling pause that only a real click needs.
+ */
 async function clickAllOptionsTab(page) {
-  const hit = await reactFindClick(page, (t) => /^all options$/i.test(t));
+  let hit = await reactFindClick(page, (t) => /^all options$/i.test(t));
   if (!hit) {
-    await page.getByRole("tab", { name: /all options/i }).first().click({ force: true, timeout: 2000 }).catch(() => {});
+    const tab = page.getByRole("tab", { name: /all options/i }).first();
+    if (!(await tab.count().catch(() => 0))) return false;
+    hit = await tab
+      .click({ force: true, timeout: 2000 })
+      .then(() => true)
+      .catch(() => false);
   }
   await page.waitForTimeout(400);
+  return !!hit;
 }
 
 async function panelIsTarget(page, targetName, deviceType) {
@@ -502,44 +508,6 @@ async function panelIsTarget(page, targetName, deviceType) {
   const got = (panel.name || "").toLowerCase();
   if (got === want) return true;
   if (!got || got === "text here..." || got === "property..." || got === "property") return false;
-  return false;
-}
-
-export async function openDeviceByMapLabel(page, labelText) {
-  if (!labelText) return false;
-  await dismissDevicePanel(page);
-
-  const clicked = await page.evaluate(
-    ({ label, fnSource }) => {
-      eval(fnSource);
-      const want = label.trim().toLowerCase();
-      const hits = [];
-      for (const el of document.querySelectorAll("div, span, p, label")) {
-        const raw = (el.textContent || "").replace(/\s+/g, " ").trim();
-        if (raw.toLowerCase() !== want) continue;
-        const r = el.getBoundingClientRect();
-        if (r.left > innerWidth * 0.62 || r.top < 60 || r.bottom > innerHeight - 70) continue;
-        if (r.width > 120 || r.height > 36) continue;
-        hits.push({ el, area: r.width * r.height, x: r.left + r.width / 2, y: r.top + r.height / 2 + 14 });
-      }
-      hits.sort((a, b) => a.area - b.area);
-      if (!hits[0]) return null;
-      reactClick(hits[0].el);
-      return { x: hits[0].x, y: hits[0].y };
-    },
-    { label: labelText, fnSource: REACT_CLICK_FN },
-  );
-
-  if (!clicked) return false;
-  await page.waitForTimeout(550);
-  if (!(await isDevicePanelOpen(page))) {
-    await clickAt(page, clicked.x, clicked.y);
-    await page.waitForTimeout(500);
-  }
-  if (await isDevicePanelOpen(page)) {
-    await clickAllOptionsTab(page);
-    return true;
-  }
   return false;
 }
 
@@ -568,7 +536,12 @@ async function readOpenedPanelName(page) {
   return (fields.name || "").toLowerCase().trim();
 }
 
-/** Open by known placement coords first — skip slow label search + spiral when coords work. */
+/**
+ * Open the Property at its placement coords first — the spiral search around them is only
+ * for when another device answers there. (Which device this is, is decided without regard
+ * to capitals: a Property called "Score" at this spot is the one to rename to "score".
+ * Whether the name was SAVED as asked is checked exactly, later.)
+ */
 export async function openDeviceForConfigure(page, item, { takenNames = new Set() } = {}) {
   const label = item.name || item.label;
   const anchor = item.configureAt || item.placeAt || { x: 400, y: 400 };
@@ -578,7 +551,16 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
   await dismissDevicePanel(page);
   if (await openDeviceAt(page, baseX, baseY)) {
     await clickAllOptionsTab(page);
-    const got = await readOpenedPanelName(page);
+    // A Property panel has no "All Options" tab, so nothing above waits for one any more
+    // (two 2 s timeouts used to pass here by accident). Give the panel a moment to draw
+    // before its first read. An empty name is accepted below as "a fresh Property" — so
+    // before believing an empty one, look again a few times.
+    await page.waitForTimeout(350);
+    let got = await readOpenedPanelName(page);
+    for (let i = 0; i < 6 && !got; i += 1) {
+      await page.waitForTimeout(50);
+      got = await readOpenedPanelName(page);
+    }
     if (!got || got === want || isPlaceholderName(got)) {
       cfgLog(`  open "${label}" via coords click (${baseX},${baseY}) panelName="${got || "(empty)"}"`);
       return { ok: true, method: "coords", click: { x: baseX, y: baseY } };
@@ -630,6 +612,51 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
   return { ok: false, method: "no-panel" };
 }
 
+// ---------------------------------------------------------------- is this the device that was meant?
+/**
+ * A device's panel does not say what kind of device it is — it only lists that device's
+ * settings, each under a heading. So the kind is told from those headings: a Trigger's panel
+ * shows "Trigger Delay", a Button's "Button Message". While an action for a known kind of
+ * device runs, a panel whose headings are mostly NOT that kind's settings is another device
+ * answering the click (two devices that overlap), and is not opened.
+ */
+let expected = null; // { name, labels: Set of lower-case setting names } | null
+let mismatch = null; // { name, shows: [headings], at: { x, y } } of the last panel turned away
+
+/** Say which kind of device the following clicks mean (null: any). `labels`: that device's setting names. */
+export function expectDevice(name, labels) {
+  expected = name && labels && labels.length ? { name, labels: new Set(labels.map(spelled)) } : null;
+  mismatch = null;
+}
+
+/** The panel last turned away because it belonged to another kind of device, or null. */
+export const wrongDevicePanel = () => mismatch;
+
+const spelled = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+
+/** Does a panel with these headings belong to a device with these settings? Unknown (too little to go by) counts as yes. */
+export function headingsFit(headings, labels) {
+  const shown = [...new Set((headings || []).map(spelled).filter(Boolean))];
+  if (shown.length < 2) return true;
+  const known = shown.filter((h) => labels.has(h)).length;
+  return known * 2 >= shown.length;
+}
+
+async function panelHeadings(page) {
+  return page
+    .evaluate(() => {
+      const out = [];
+      for (const el of document.querySelectorAll("h5")) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 20 || r.height < 8 || r.left < innerWidth * 0.45) continue;
+        const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (t && t.length < 80) out.push(t);
+      }
+      return out;
+    })
+    .catch(() => []);
+}
+
 export async function openDeviceAt(page, x, y, { anyDevice = false } = {}) {
   await dismissDevicePanel(page);
   const vp = await getViewport(page);
@@ -645,82 +672,38 @@ export async function openDeviceAt(page, x, y, { anyDevice = false } = {}) {
     await page.waitForTimeout(450);
     if (await detect(page)) {
       await clickAllOptionsTab(page);
+      if (expected) {
+        const shows = await panelHeadings(page);
+        if (!headingsFit(shows, expected.labels)) {
+          mismatch = { name: expected.name, shows: shows.slice(0, 4), at: { x: pt.x, y: pt.y } };
+          log(`  The panel that opened at (${pt.x},${pt.y}) shows ${shows.slice(0, 3).map((h) => `"${h}"`).join(", ")} — not a ${expected.name}'s settings: another device answers the click there`);
+          await dismissDevicePanel(page);
+          return false;
+        }
+      }
       return true;
     }
   }
   return false;
 }
 
-export async function openDeviceForItem(page, item, { preferLabel = true, preferCoords = false } = {}) {
+/**
+ * Open the device an action means by clicking where it was placed.
+ * Resolves to { ok, method }: "coords" (open), "no-panel" (nothing opened there) or
+ * "wrong-device" (a Property with another name answered).
+ */
+export async function openDeviceForItem(page, item) {
   const label = item.name || item.label;
   await dismissDevicePanel(page);
 
   const anyDevice = item.type !== "property";
-  const tryCoords = async () => {
-    const { x, y } = item.configureAt || item.placeAt || { x: 400, y: 400 };
-    if (await openDeviceAt(page, x, y, { anyDevice })) {
-      if (await panelIsTarget(page, label, item.type)) return { ok: true, method: "coords" };
-      const panel = await readPropertyPanel(page);
-      log(`  Coords (${x},${y}) opened "${panel.name || "?"}" not "${label}" - skipped`);
-      await dismissDevicePanel(page);
-      return { ok: false, method: "wrong-device" };
-    }
-    return { ok: false, method: "no-panel" };
-  };
-
-  if (preferCoords) return tryCoords();
-
-  if (preferLabel && label && !String(label).startsWith("===")) {
-    if (await openDeviceByMapLabel(page, label)) {
-      if (await panelIsTarget(page, label, item.type)) return { ok: true, method: "label" };
-      const panel = await readPropertyPanel(page);
-      log(`  Label "${label}" opened "${panel.name || "?"}" - wrong device, trying coords`);
-      await dismissDevicePanel(page);
-    }
-  }
-
-  return tryCoords();
-}
-
-async function selectDropdownOption(page, rowLabel, optionText) {
-  return selectSidebarDropdown(page, rowLabel, optionText);
-}
-
-async function fillSidebarInput(page, labelPattern, value) {
-  const panel = await getDevicePanel(page);
-  if (!panel) return false;
-
-  const pattern = labelPattern.source || labelPattern;
-  if (/property name/i.test(pattern)) return fillInputInPanel(page, panel, 0, value);
-  if (/default value/i.test(pattern)) return fillInputInPanel(page, panel, 1, value);
-
-  const filled = await page.evaluate(
-    ({ label, val }) => {
-      const panels = [...document.querySelectorAll("div, aside, section")].filter((d) => {
-        const t = (d.innerText || "").slice(0, 900);
-        return /property name/i.test(t);
-      });
-      const sb = panels[0];
-      if (!sb) return null;
-      const re = new RegExp(label, "i");
-      for (const input of sb.querySelectorAll("input:not([type='hidden']):not([type='checkbox'])")) {
-        let ctx = "";
-        let p = input.parentElement;
-        for (let d = 0; p && d < 12; d += 1) ctx += " " + (p.innerText || "").slice(0, 90), (p = p.parentElement);
-        if (!re.test(ctx)) continue;
-        input.focus();
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(input, String(val));
-        else input.value = String(val);
-        input.dispatchEvent(new InputEvent("input", { bubbles: true }));
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-        return true;
-      }
-      return false;
-    },
-    { label: pattern, val: value },
-  );
-  return !!filled;
+  const { x, y } = item.configureAt || item.placeAt || { x: 400, y: 400 };
+  if (!(await openDeviceAt(page, x, y, { anyDevice }))) return { ok: false, method: "no-panel" };
+  if (await panelIsTarget(page, label, item.type)) return { ok: true, method: "coords" };
+  const panel = await readPropertyPanel(page);
+  log(`  Coords (${x},${y}) opened "${panel.name || "?"}" not "${label}" - skipped`);
+  await dismissDevicePanel(page);
+  return { ok: false, method: "wrong-device" };
 }
 
 const typeMatches = (got, want) => new RegExp(`^${String(want).replace(/[/]/g, "\\/")}$`, "i").test(String(got || "").trim());
@@ -746,7 +729,32 @@ async function ensurePropertyType(page, wantType = "Number") {
   log(`  WARN: Property Type still "${state.type || "?"}" after retries (wanted ${wantType})`);
   return false;
 }
-const ensurePropertyTypeNumber = (page) => ensurePropertyType(page, "Number");
+
+/**
+ * Index, among the dropdowns (".ant-select") inside `root`, of the one that sits under the
+ * heading (h5) whose whole text matches `headingSource` (a regex source, matched without
+ * regard to capitals). -1 when there is none.
+ *
+ * Each row of a Property panel is a small box holding its heading and its control, so the
+ * heading of a dropdown is the first h5 met while walking up from it. Runs inside the page
+ * (sent there as source), so it must not use anything from outside itself.
+ */
+export function selectIndexUnderHeading(root, headingSource) {
+  const heading = new RegExp(headingSource, "i");
+  const all = [...root.querySelectorAll(".ant-select")];
+  return all.findIndex((sel) => {
+    for (let e = sel; e && e !== root; e = e.parentElement) {
+      const h = e.querySelector && e.querySelector("h5");
+      if (h) return heading.test((h.textContent || "").trim());
+    }
+    return false;
+  });
+}
+
+async function selectIndexFor(panel, headingSource) {
+  // Playwright sends the function itself into the page and calls it with (panel element, heading).
+  return panel.evaluate(selectIndexUnderHeading, headingSource).catch(() => -1);
+}
 
 /**
  * Index (among the panel's .ant-select elements) of the one under the "Property Scope"
@@ -754,16 +762,7 @@ const ensurePropertyTypeNumber = (page) => ensurePropertyType(page, "Number");
  * Text defaults and the transmit/broadcast rows are selects too.
  */
 async function scopeSelectIndex(panel) {
-  const idx = await panel.evaluate((root) => {
-    const all = [...root.querySelectorAll(".ant-select")];
-    return all.findIndex((sel) => {
-      for (let e = sel; e && e !== root; e = e.parentElement) {
-        const h = e.querySelector && e.querySelector("h5");
-        if (h) return /^property scope$/i.test((h.textContent || "").trim());
-      }
-      return false;
-    });
-  }).catch(() => -1);
+  const idx = await selectIndexFor(panel, "^property scope$");
   if (idx >= 0) return idx;
   const n = await panel.locator(".ant-select").count();
   return n >= 4 ? 3 : PROP_SELECT.scope;
@@ -783,7 +782,6 @@ async function ensurePropertyScope(page, wantScope = "global") {
   }
   return false;
 }
-const ensurePropertyScopeGlobal = (page) => ensurePropertyScope(page, "global");
 
 /** Does the panel's current default match the requested one, honouring the property type? */
 function defaultMatches(type, want, got) {
@@ -793,6 +791,57 @@ function defaultMatches(type, want, got) {
   }
   if (/text/i.test(type)) return String(want).trim() === String(got ?? "").trim();
   return valuesMatch(want, got);
+}
+
+/**
+ * Is a freshly opened Property already exactly what was asked for?
+ * `want` is { name, type, value, scope }; `shown` is what the panel shows.
+ *
+ * Only Number and Text properties can say yes: a True/False default lives in a dropdown
+ * that this read does not cover, so those are always written.
+ */
+export function propertyAlreadySet(want, shown) {
+  if (!shown || !shown.ok || /true\/false/i.test(String(want.type))) return false;
+  return (
+    sameName(want.name, shown.name) &&
+    typeMatches(shown.type, want.type) &&
+    defaultMatches(want.type, want.value, shown.value) &&
+    typeMatches(shown.scope, want.scope)
+  );
+}
+
+/**
+ * Was a Property saved as asked? `read` is what the REOPENED panel shows, or null when the
+ * device could not be opened again. Not being able to look proves nothing, so that is a
+ * failure too — never a pass on the strength of what was typed a moment ago.
+ */
+export function propertyVerdict(want, read) {
+  if (!read || !read.ok) {
+    return {
+      ok: false,
+      reopened: false,
+      detail: "verify-reopen-failed: the Property could not be opened again to check what Gimkit saved",
+    };
+  }
+  const nameOk = sameName(want.name, read.name);
+  const typeOk = typeMatches(read.type, want.type);
+  const valOk = defaultMatches(want.type, want.value, read.value);
+  const scopeOk = typeMatches(read.scope, want.scope);
+  const wrong = [];
+  if (!nameOk) wrong.push(`the name is "${read.name ?? ""}" (wanted "${want.name}")`);
+  if (!typeOk) wrong.push(`the type is "${read.type ?? ""}" (wanted ${want.type})`);
+  if (!valOk) wrong.push(`the default is "${read.value ?? ""}" (wanted ${JSON.stringify(want.value)})`);
+  if (!scopeOk) wrong.push(`the scope is "${read.scope ?? ""}" (wanted ${want.scope})`);
+  const flags = `name=${nameOk} val=${valOk} type=${typeOk} scope=${scopeOk}`;
+  return {
+    ok: wrong.length === 0,
+    reopened: true,
+    nameOk,
+    typeOk,
+    valOk,
+    scopeOk,
+    detail: wrong.length ? `${flags} — after reopening, ${wrong.join("; ")}` : flags,
+  };
 }
 
 async function fillPropertyFields(page, name, defaultValue, { propertyType = "Number", scope = "global" } = {}) {
@@ -810,6 +859,13 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
 
   const before = await readPropertyPanel(page);
   cfgLogPanel("before", before);
+
+  // Already exactly as asked: a freshly opened panel shows what Gimkit has saved, so there
+  // is nothing to write and nothing a second open could add.
+  if (propertyAlreadySet({ name, type: propertyType, value: defaultValue, scope }, before)) {
+    cfgLog("  already set exactly as asked — nothing to write");
+    return { nameOk: true, valOk: true, typeOk: true, scopeOk: true, panel: before, unchanged: true };
+  }
 
   await ensurePropertyType(page, propertyType);
   await page.waitForTimeout(500);
@@ -832,8 +888,12 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
   await fillLabeledInput(page, panel, "Property Name", name);
   await page.waitForTimeout(350);
   panel = await getDevicePanel(page, { silent: true });
-  if (isBool) await setBooleanDefault(page, panel, defaultValue);
-  else await fillLabeledInput(page, panel, "Default Value", defaultValue);
+  if (isBool) {
+    await setBooleanDefault(page, panel, defaultValue);
+    // Nothing is typed for a True/False default, so the keystroke + blur that makes Gimkit
+    // save the filled name has to happen in the name box itself.
+    await retypeLastNameCharacter(page, panel, name);
+  } else await fillLabeledInput(page, panel, "Default Value", defaultValue);
   await page.waitForTimeout(350);
 
   const after = await readPropertyPanel(page);
@@ -844,7 +904,7 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
   }
 
   return {
-    nameOk: (after.name || "").toLowerCase() === name.toLowerCase(),
+    nameOk: sameName(name, after.name),
     valOk: defaultMatches(propertyType, defaultValue, after.value),
     typeOk: typeMatches(after.type, propertyType),
     scopeOk: typeMatches(after.scope, scope),
@@ -853,11 +913,14 @@ async function fillPropertyFields(page, name, defaultValue, { propertyType = "Nu
 }
 
 /**
- * True/False properties show the default as a dropdown between Type and Scope
- * (so ant-select[2] becomes the default and [3] the scope). Best-effort: we
- * pick the option whose text matches true/false (or yes/no).
+ * True/False properties show the default as a dropdown between Type and Scope. It is
+ * found by its own "Default Value" heading, the same way the scope dropdown is — counting
+ * dropdowns (the third of four) picks the wrong one when the panel shows extra dropdowns.
+ * Only when no such heading is found does the old position guess apply.
  */
 async function booleanDefaultSelect(panel) {
+  const idx = await selectIndexFor(panel, "^default value$");
+  if (idx >= 0) return panel.locator(".ant-select").nth(idx);
   const n = await panel.locator(".ant-select").count();
   if (n < 4) return null;
   return panel.locator(".ant-select").nth(2);
@@ -871,7 +934,7 @@ async function setBooleanDefault(page, panel, value) {
   const want = /^(true|yes|on|1)$/i.test(String(value)) ? "true" : "false";
   const sel = await booleanDefaultSelect(panel);
   if (!sel) {
-    cfgLog(`  [Default Value] FAIL: no boolean default dropdown found (need 4 selects)`);
+    cfgLog(`  [Default Value] FAIL: no True/False default dropdown found (no "Default Value" heading, fewer than 4 dropdowns)`);
     return false;
   }
   const current = await readBooleanDefault(page, panel);
@@ -886,32 +949,6 @@ async function setBooleanDefault(page, panel, value) {
   const ok = defaultMatches("True/False", want, after);
   cfgLog(`  [Default Value] boolean want=${want} readBack="${after}" ok=${ok}`);
   return ok;
-}
-
-async function enableCheckboxNear(page, labelPattern) {
-  return page.evaluate(
-    ({ minLeft, label }) => {
-      const panels = [...document.querySelectorAll("div, aside, section")].filter((d) => {
-        const r = d.getBoundingClientRect();
-        return r.left > innerWidth * minLeft && r.width > 220 && r.height > 280;
-      });
-      const sb = panels[0];
-      if (!sb) return false;
-      const re = new RegExp(label, "i");
-      for (const row of sb.querySelectorAll("div, label, span, p")) {
-        const t = (row.innerText || "").slice(0, 120);
-        if (!re.test(t)) continue;
-        const box = row.querySelector("input[type='checkbox']")
-          || row.parentElement?.querySelector("input[type='checkbox']");
-        if (box) {
-          if (!box.checked) box.click();
-          return true;
-        }
-      }
-      return false;
-    },
-    { minLeft: SIDEBAR_MIN_LEFT, label: labelPattern.source || labelPattern },
-  );
 }
 
 /**
@@ -1005,62 +1042,6 @@ async function focusChannelInput(page, kind) {
   );
 }
 
-/** Click the channel option in the open ant-select dropdown (commits Gimkit's onChange). */
-async function pickChannelOption(page, channel) {
-  await page.waitForTimeout(350);
-  const want = channel.toLowerCase();
-  const scan = await page.evaluate(() => {
-    const out = [];
-    for (const dd of document.querySelectorAll(
-      ".ant-select-dropdown:not(.ant-select-dropdown-hidden), [role='listbox']",
-    )) {
-      for (const item of dd.querySelectorAll(".ant-select-item-option, [role='option'], li")) {
-        const t = (item.textContent || "").replace(/\s+/g, " ").trim();
-        if (t) out.push(t);
-      }
-    }
-    return out;
-  });
-  cfgLog(`  [channel] dropdown options: ${JSON.stringify(scan.slice(0, 8))}`);
-
-  const picked = await page.evaluate((ch) => {
-    const w = ch.toLowerCase();
-    const dds = [
-      ...document.querySelectorAll(
-        ".ant-select-dropdown:not(.ant-select-dropdown-hidden), [role='listbox']",
-      ),
-    ];
-    // Prefer exact channel text; then "create …" option; then first containing it.
-    const score = (t) => {
-      const tl = t.toLowerCase();
-      if (tl === w) return 3;
-      if (/create|add/i.test(tl) && tl.includes(w)) return 2;
-      if (tl.includes(w)) return 1;
-      return 0;
-    };
-    let best = null;
-    let bestScore = 0;
-    for (const dd of dds) {
-      for (const item of dd.querySelectorAll(".ant-select-item-option, [role='option'], li")) {
-        const t = (item.textContent || "").replace(/\s+/g, " ").trim();
-        if (!t) continue;
-        const s = score(t);
-        if (s <= bestScore) continue;
-        const r = item.getBoundingClientRect();
-        if (r.width < 8 || r.height < 6) continue;
-        best = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        bestScore = s;
-      }
-    }
-    return best;
-  }, want);
-
-  if (!picked) return false;
-  await page.mouse.click(picked.x, picked.y);
-  await page.waitForTimeout(350);
-  return true;
-}
-
 async function fillChannelField(page, channel, kind) {
   await clickAllOptionsTab(page);
   await page.waitForTimeout(250);
@@ -1068,9 +1049,17 @@ async function fillChannelField(page, channel, kind) {
   const focus = await focusChannelInput(page, kind);
   if (!focus.ok) {
     cfgLog(`  [channel ${kind}] FAIL: ${focus.reason}`);
-    return "";
+    return { found: false, read: "", reason: focus.reason };
   }
   cfgLog(`  [channel ${kind}] header="${focus.header}" isSelect=${focus.isSelect}`);
+
+  // Already this channel: a freshly opened device shows what Gimkit has saved, so there is
+  // nothing to type. (Capitals count: "Go" and "go" are two different channels.)
+  const current = await readChannelField(page);
+  if (sameName(channel, current)) {
+    cfgLog(`  [channel ${kind}] already "${current}" — nothing to type`);
+    return { found: true, read: current, unchanged: true };
+  }
 
   // Open the combobox and type the channel name (real keyboard).
   await page.mouse.click(focus.x, focus.y);
@@ -1091,18 +1080,24 @@ async function fillChannelField(page, channel, kind) {
 
   const readBack = await readChannelField(page);
   cfgLog(`  [channel ${kind}] committed "${channel}" readBack="${readBack}"`);
-  return readBack || "";
+  return { found: true, read: readBack || "" };
 }
 
-/** Reopen a device by coords and read back its saved channel (true persistence check). */
+/**
+ * Reopen a device by coords and read back its saved channel (true persistence check).
+ * Resolves to null when the device could not be opened again — which is not the same as
+ * "it has no channel", and must never count as saved.
+ */
 async function reopenAndReadChannel(page, item, kind) {
   await dismissDevicePanel(page);
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
-  if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return "";
+  if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return null;
   await clickAllOptionsTab(page);
   await page.waitForTimeout(200);
-  // tag the field (focusChannelInput tags it; ignore the click-open side effect)
-  await focusChannelInput(page, kind);
+  // Find and tag the channel box (this only looks; it does not click). When it cannot be
+  // found again there is nothing to read, which is "could not check", not "empty".
+  const focus = await focusChannelInput(page, kind);
+  if (!focus.ok) return null;
   await page.waitForTimeout(150);
   const v = await readChannelField(page);
   await page.keyboard.press("Escape").catch(() => {}); // close any opened dropdown
@@ -1150,23 +1145,22 @@ export async function configurePropertyDevice(
   const check = await fillPropertyFields(page, item.name, defaultValue, { propertyType, scope });
   await dismissDevicePanel(page);
 
-  // Verify by REOPENING the device — confirms the value actually persisted.
+  if (check.unchanged) {
+    takenNames.add(item.name.toLowerCase());
+    cfgLogSummary(`OK Property "${item.name}" ${propertyType}=${defaultValue} ${scope} (already set — nothing written)`);
+    return { ok: true, reason: null, ...check };
+  }
+
+  // Verify by REOPENING the device — confirms the value actually persisted. When the reopen
+  // fails there is nothing to confirm it with, so that counts as not saved (it used to pass
+  // on what the panel showed right after typing, which is exactly what Gimkit may drop).
   const v = await reopenAndReadProperty(page, item, propertyType);
   await dismissDevicePanel(page);
-  let ok;
-  let detail;
-  if (v && v.ok) {
-    const nameOk = (v.name || "").toLowerCase() === item.name.toLowerCase();
-    const typeOk = typeMatches(v.type, propertyType);
-    const valOk = defaultMatches(propertyType, defaultValue, v.value);
-    const scopeOk = typeMatches(v.scope, scope);
-    ok = nameOk && typeOk && valOk && scopeOk;
-    detail = `name=${nameOk} val=${valOk} type=${typeOk} scope=${scopeOk}`;
-    cfgLog(`  VERIFY reopen: name="${v.name}" type="${v.type}" val="${v.value}" scope="${v.scope}" -> ${ok}`);
-  } else {
-    ok = check.nameOk && check.valOk && check.typeOk && check.scopeOk !== false;
-    detail = `name=${check.nameOk} val=${check.valOk} type=${check.typeOk} scope=${check.scopeOk} (no-reopen)`;
-  }
+  const verdict = propertyVerdict({ name: item.name, type: propertyType, value: defaultValue, scope }, v);
+  const ok = verdict.ok;
+  let detail = verdict.detail;
+  if (verdict.reopened) cfgLog(`  VERIFY reopen: name="${v.name}" type="${v.type}" val="${v.value}" scope="${v.scope}" -> ${ok}`);
+  else cfgLog("  VERIFY reopen: FAIL — could not open the Property again, so nothing confirms it was saved");
 
   if (ok) {
     takenNames.add(item.name.toLowerCase());
@@ -1189,7 +1183,13 @@ async function reopenAndReadProperty(page, item, propertyType = "Number") {
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y))) return null;
   await page.waitForTimeout(200);
-  const fields = await readPanelFields(page);
+  let fields = await readPanelFields(page);
+  // An empty name here fails the action, so do not take it from a panel that is still
+  // drawing: look again a few times (nothing else waits before this read any more).
+  for (let i = 0; i < 6 && (!fields.ok || !fields.name); i += 1) {
+    await page.waitForTimeout(50);
+    fields = await readPanelFields(page);
+  }
   if (fields.ok && /true\/false/i.test(propertyType)) {
     const panel = await getDevicePanel(page, { silent: true });
     if (panel) {
@@ -1260,8 +1260,9 @@ async function tagTextContentField(page) {
  */
 export async function configureTextLabel(page, item, label) {
   const want = String(label);
+  let read = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const opened = await openDeviceForItem(page, item, { preferLabel: false, preferCoords: true });
+    const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
     await clickAllOptionsTab(page);
     await page.waitForTimeout(300);
@@ -1274,62 +1275,89 @@ export async function configureTextLabel(page, item, label) {
       await dismissDevicePanel(page);
       return { ok: false, reason: field.reason };
     }
-    if (field.value.trim() !== want.trim()) {
-      await page.mouse.click(field.x, field.y);
-      await page.waitForTimeout(150);
-      await page.keyboard.press("Control+A").catch(() => {});
-      await page.keyboard.press("Delete").catch(() => {});
-      await page.waitForTimeout(80);
-      await page.keyboard.type(want, { delay: 30 });
-      await page.waitForTimeout(150);
-      await page.keyboard.press("Tab").catch(() => {});
-      await page.waitForTimeout(300);
+    // Already this text: a freshly opened device shows what Gimkit has saved, so there is
+    // nothing to type and nothing a second open could add.
+    if (field.value.trim() === want.trim()) {
+      await dismissDevicePanel(page);
+      cfgLog(`  [text] already "${want}" — nothing to type`);
+      return { ok: true, read: field.value, unchanged: true };
     }
+    await page.mouse.click(field.x, field.y);
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Control+A").catch(() => {});
+    await page.keyboard.press("Delete").catch(() => {});
+    await page.waitForTimeout(80);
+    await page.keyboard.type(want, { delay: 30 });
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Tab").catch(() => {});
+    await page.waitForTimeout(300);
     await dismissDevicePanel(page);
 
-    // Reopen → read back.
+    // Reopen → read back. `read` stays null when the device could not be reopened or its
+    // text box not found again: that proves nothing, so it never counts as saved.
     const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
-    let read = "";
+    read = null;
     if (await openDeviceAt(page, at.x, at.y, { anyDevice: true })) {
       await page.waitForTimeout(200);
       if (await tagGenericPanel(page)) {
         const again = await tagTextContentField(page);
-        read = again.ok ? again.value : "";
+        if (again.ok) read = again.value;
       }
     }
     await dismissDevicePanel(page);
-    cfgLog(`  [text] want="${want}" readBack="${read}" attempt=${attempt}`);
-    if (read.trim() === want.trim()) return { ok: true, read };
+    cfgLog(`  [text] want="${want}" readBack=${read === null ? "(could not reopen)" : `"${read}"`} attempt=${attempt}`);
+    if (read !== null && read.trim() === want.trim()) return { ok: true, read };
   }
-  return { ok: false, reason: "text-not-persisted" };
+  return { ok: false, reason: textFailure(want, read) };
+}
+
+/** Why a Text's content counts as not saved, in words (short code first). */
+export function textFailure(want, read) {
+  if (read === null || read === undefined) return "text-not-persisted: the Text could not be opened again to check what Gimkit saved";
+  return `text-not-persisted: after reopening, the Text shows "${read}" (wanted "${want}")`;
 }
 
 export async function configureButtonChannel(page, item, channelOut) {
-  const opened = await openDeviceForItem(page, item, { preferCoords: true });
+  const opened = await openDeviceForItem(page, item);
   if (!opened.ok) return { ok: false, reason: opened.method };
   return setAndVerifyChannel(page, item, channelOut, "out");
 }
 
 export async function configureTriggerChannel(page, item, channelIn) {
-  const opened = await openDeviceForItem(page, item, { preferCoords: true });
+  const opened = await openDeviceForItem(page, item);
   if (!opened.ok) return { ok: false, reason: opened.method };
   return setAndVerifyChannel(page, item, channelIn, "in");
 }
 
-/** Set channel, then reopen the device to confirm it PERSISTED; retry once if not. */
+/**
+ * Why a channel counts as not saved, in words. `saved` is what the reopened device shows,
+ * or null when it could not be opened again. Keeps the short code first (logs look for it).
+ */
+export function channelFailure(channel, saved) {
+  if (saved === null || saved === undefined) return "channel-not-persisted: the device (or its channel box) could not be found again to check what Gimkit saved";
+  return `channel-not-persisted: after reopening, the channel is "${saved}" (wanted "${channel}" — capitals count)`;
+}
+
+/**
+ * Set channel, then reopen the device to confirm it PERSISTED; retry once if not.
+ * (A channel the freshly opened device already shows is accepted without typing or reopening.)
+ */
 async function setAndVerifyChannel(page, item, channel, kind) {
+  let saved = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    await fillChannelField(page, channel, kind);
+    const filled = await fillChannelField(page, channel, kind);
     await dismissDevicePanel(page);
-    const saved = await reopenAndReadChannel(page, item, kind);
+    if (filled.unchanged) return { ok: true, channel, read: filled.read, unchanged: true };
+    saved = await reopenAndReadChannel(page, item, kind);
     await dismissDevicePanel(page);
-    const ok = saved.toLowerCase() === channel.toLowerCase();
-    cfgLog(`  [channel ${kind}] VERIFY reopen "${item.name}" saved="${saved}" -> ${ok}`);
+    // The whole name must be the same, capitals included; a failed reopen (null) is not a pass.
+    const ok = saved !== null && sameName(channel, saved);
+    cfgLog(`  [channel ${kind}] VERIFY reopen "${item.name}" saved=${saved === null ? "(could not reopen)" : `"${saved}"`} -> ${ok}`);
     if (ok) return { ok: true, channel, read: saved };
     if (attempt < 2) {
       cfgLog(`  [channel ${kind}] not persisted — retrying once`);
-      await openDeviceForItem(page, item, { preferCoords: true });
+      await openDeviceForItem(page, item);
     }
   }
-  return { ok: false, channel, reason: "channel-not-persisted" };
+  return { ok: false, channel, reason: channelFailure(channel, saved) };
 }

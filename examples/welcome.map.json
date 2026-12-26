@@ -1,0 +1,21 @@
+{
+  "name": "Welcome sign (JSON spec)",
+  "comment": "The same map as examples/welcome.gkc: options given when a device is placed, a Lifecycle, wires between named connections, block code on a wire pulse.",
+  "layout": { "origin": [100, 120], "gap": [110, 80] },
+  "devices": [
+    { "type": "lifecycle", "name": "Game start", "at": "r0c0",
+      "options": { "Event": "Game Start", "When event occurs, transmit on": "game-started" } },
+    { "type": "property", "name": "visits", "at": "r0c1", "value": 0 },
+    { "type": "trigger", "name": "Count visit", "at": "r0c2", "receives": "game-started", "hidden": true,
+      "options": { "Trigger Delay": 1 },
+      "blocks": "property visits = {visits} + 1" },
+    { "type": "button", "name": "Visit again", "at": "r1c0",
+      "options": { "Button Message": "Visit again", "Interaction Duration": "1 Second" } },
+    { "type": "text", "text": "Visits: 0", "at": "r1c2", "size": 32,
+      "when": "On wire pulse", "blocks": ["text = \"Visits: \" + {visits}"] }
+  ],
+  "wires": [
+    { "from": "Visit again", "out": "Button pressed", "to": "Count visit", "in": "Trigger" },
+    { "from": "Count visit", "out": "Triggered", "to": "Visits: 0", "in": "Run wire pulse block" }
+  ]
+}

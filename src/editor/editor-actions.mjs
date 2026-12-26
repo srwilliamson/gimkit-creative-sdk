@@ -1,10 +1,11 @@
 /**
  * Gimkit Creative editor UI — overlay-safe clicks, keeps Devices panel open between placements.
  */
-import { CONFIG, log, getViewport } from "./config.mjs";
+import { CONFIG, log, getViewport, envNumber } from "./config.mjs";
 import { GKC, scanEditorState, parseMapId, navigateToEditUrl } from "./gkc-knowledge.mjs";
 
-const CLICK_TIMEOUT = Number(process.env.GKC_CLICK_TIMEOUT_MS) || 2500;
+// Playwright reads a timeout of 0 as "wait for ever", so the least accepted value is 1 ms.
+const CLICK_TIMEOUT = envNumber(process.env.GKC_CLICK_TIMEOUT_MS, 2500, { min: 1 });
 
 export const REACT_CLICK_FN = `function reactClick(el) {
   if (!el) return false;
@@ -47,20 +48,9 @@ export const REACT_CLICK_FN = `function reactClick(el) {
   return true;
 }`;
 
-let devicesPanelReady = false;
-
-export function resetPlacementSession() {
-
-  devicesPanelReady = false;
-
-}
-
 export async function clickAt(page, x, y) {
-
   await page.mouse.click(x, y);
-
   await page.waitForTimeout(120);
-
 }
 
 export async function clickTextForce(page, patterns) {
@@ -193,11 +183,7 @@ export async function clickAddButton(page) {
 
 export async function openAddMenu(page) {
   const state = await readAddPanelState(page);
-  if (state.devicesOpen) {
-    devicesPanelReady = true;
-    return true;
-  }
-  if (state.addOpen) return true;
+  if (state.devicesOpen || state.addOpen) return true;
 
   await page.keyboard.press(GKC.hotkeys.addMenu);
   await page.waitForTimeout(500);
@@ -228,11 +214,7 @@ export async function clickDevicesCategory(page) {
 
 /** Must be on Devices sub-panel with search box — not just TERRAIN/PROPS/DEVICES tiles. */
 export async function ensureDevicesPanel(page) {
-  let state = await readAddPanelState(page);
-  if (state.devicesOpen) {
-    devicesPanelReady = true;
-    return true;
-  }
+  if ((await readAddPanelState(page)).devicesOpen) return true;
 
   await dismissDevicePanel(page);
 
@@ -244,37 +226,25 @@ export async function ensureDevicesPanel(page) {
 
     // Click the Devices category tile (real mouse click).
     await clickDevicesCategory(page);
-    if ((await readAddPanelState(page)).devicesOpen) {
-      devicesPanelReady = true;
-      return true;
-    }
+    if ((await readAddPanelState(page)).devicesOpen) return true;
 
     // Fallback: React synthetic click on exact "Devices" text.
     await selectDevicesCategory(page);
     await page.waitForTimeout(450);
-    if ((await readAddPanelState(page)).devicesOpen) {
-      devicesPanelReady = true;
-      return true;
-    }
+    if ((await readAddPanelState(page)).devicesOpen) return true;
 
     await page.keyboard.press("Escape").catch(() => {});
     await page.waitForTimeout(200);
   }
 
-  devicesPanelReady = false;
   return false;
 }
 
 export async function selectDevicesCategory(page) {
-  const state = await readAddPanelState(page);
-  if (state.devicesOpen) {
-    devicesPanelReady = true;
-    return true;
-  }
+  if ((await readAddPanelState(page)).devicesOpen) return true;
   const hit = await reactFindClick(page, (t) => /^devices$/i.test(t));
   if (hit) {
     await page.waitForTimeout(450);
-    devicesPanelReady = true;
     return true;
   }
   return clickTextForce(page, [/^devices$/i, "Devices"]);
@@ -315,30 +285,74 @@ export async function searchDevice(page, query) {
   return false;
 }
 
+/**
+ * Which search result to click for a device type.
+ *
+ * `hits` are the visible results whose text starts with the wanted name:
+ * [{ text, left, area }] with `text` already lower-cased. A result whose text IS the name
+ * wins over one that only starts with it — searching "Flag" also lists "Flag Capture Zone",
+ * and nothing after the click can tell which of the two was placed. Among results of the
+ * same kind the long-standing order stays: right-most first, then largest.
+ *
+ * Returns the index into `hits`, or -1 when there is none. It also runs inside the page
+ * (its source is sent there), so it must not use anything defined outside itself.
+ */
+/**
+ * Is this text (of an element in the Devices panel) a search result for the device `name`?
+ * The name itself, or a card that starts with it: the name followed by the line that
+ * describes the device. That line can be long, so the limit is counted from the name.
+ */
+export function isDeviceResult(text, name) {
+  const t = String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const want = String(name).trim().toLowerCase();
+  if (!t || !want || t.length > want.length + 120) return false;
+  return t === want || t.startsWith(want);
+}
+
+export function chooseDeviceResult(hits, name) {
+  const want = String(name).trim().toLowerCase();
+  const exact = hits.some((h) => h.text === want);
+  let best = -1;
+  for (let i = 0; i < hits.length; i += 1) {
+    if (exact && hits[i].text !== want) continue;
+    if (best < 0 || hits[i].left > hits[best].left || (hits[i].left === hits[best].left && hits[i].area > hits[best].area)) best = i;
+  }
+  return best;
+}
+
 export async function pickDeviceFromResults(page, deviceName) {
   const want = deviceName.trim().toLowerCase();
   const hit = await page.evaluate(
-    ({ fnSource, name }) => {
+    ({ fnSource, chooseSource, resultSource, name }) => {
       // eslint-disable-next-line no-eval
       eval(fnSource);
+      const choose = new Function("return (" + chooseSource + ");")();
+      const isResult = new Function("return (" + resultSource + ");")();
       const hits = [];
-      for (const el of document.querySelectorAll("button, [role='button'], div, span, p, li")) {
+      // A result card is a heading with the device's name and a line that describes it. The heading
+      // is the exact match; the card around it (name + description) can be far longer than the name
+      // ("Item Granter" + "Grant/remove items from a player's inventory"), so it is not cut off at a
+      // fixed length — seen live: every device with a long description could not be picked.
+      for (const el of document.querySelectorAll("h1, h2, h3, h4, h5, h6, button, [role='button'], div, span, p, li")) {
         const t = (el.textContent || "").replace(/\s+/g, " ").trim();
-        if (!t || t.length > 50) continue;
         const tl = t.toLowerCase();
-        if (tl === name || tl.startsWith(name)) {
+        if (isResult(t, name)) {
           const r = el.getBoundingClientRect();
           if (r.width < 20 || r.height < 14) continue;
           if (r.left < innerWidth * 0.45) continue;
-          hits.push({ el, area: r.width * r.height, left: r.left });
+          hits.push({ el, text: tl, area: r.width * r.height, left: r.left });
         }
       }
-      hits.sort((a, b) => b.left - a.left || b.area - a.area);
-      return hits[0] ? reactClick(hits[0].el) : false;
+      const i = choose(hits, name);
+      if (i < 0) return null;
+      // eslint-disable-next-line no-undef
+      return { clicked: reactClick(hits[i].el), text: hits[i].text, exact: hits[i].text === name };
     },
-    { fnSource: REACT_CLICK_FN, name: want },
+    { fnSource: REACT_CLICK_FN, chooseSource: chooseDeviceResult.toString(), resultSource: isDeviceResult.toString(), name: want },
   );
-  if (hit) {
+  if (hit && hit.clicked) {
+    // No result is called exactly that: say what was clicked instead, so a wrong device can be traced.
+    if (!hit.exact) log(`  No search result is named exactly "${deviceName}" — clicked "${hit.text}"`);
     await page.waitForTimeout(400);
     return true;
   }
@@ -362,15 +376,11 @@ export async function placeDeviceAt(page, x, y) {
     log(`  Clamped click (${x},${y}) -> (${pt.x},${pt.y}) — was off-screen`);
   }
   await clickAt(page, pt.x, pt.y);
-
   await page.waitForTimeout(CONFIG.placeDelayMs);
-
   await dismissDevicePanel(page);
-
 }
 
 export async function prepareEditor(page) {
-  resetPlacementSession();
   const edit = await ensureEditMode(page);
   if (!edit.ok) {
     for (const h of edit.state.hints) log(`  ${h}`);
@@ -387,22 +397,25 @@ export async function placeOneDevice(page, gkcDeviceType, x, y) {
 
   if (!(await ensureDevicesPanel(page))) {
     log(`  Could not open Devices panel — press E → Devices manually if stuck`);
-    devicesPanelReady = false;
     return false;
   }
 
   if (!(await searchDevice(page, gkcDeviceType))) {
     log(`  Search box missing — reopening Devices`);
-    devicesPanelReady = false;
     if (!(await ensureDevicesPanel(page))) return false;
     if (!(await searchDevice(page, gkcDeviceType))) return false;
   }
 
   const picked = await pickDeviceFromResults(page, gkcDeviceType);
-  if (!picked) log(`  Could not pick "${gkcDeviceType}" — check Devices search`);
+  if (!picked) {
+    // Nothing is in hand: do not click the map, and do not leave Gimkit's Add panel open over it.
+    log(`  Could not pick "${gkcDeviceType}" — check Devices search`);
+    await dismissDevicePanel(page);
+    await page.keyboard.press("Escape").catch(() => {});
+    return false;
+  }
 
   await placeDeviceAt(page, x, y);
-  devicesPanelReady = true;
   return picked;
 }
 

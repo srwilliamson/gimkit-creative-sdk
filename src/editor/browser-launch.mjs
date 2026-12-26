@@ -6,6 +6,7 @@
 import { chromium } from "playwright";
 import { CONFIG, log } from "./config.mjs";
 import { warmBrowserContext, ensureGimkitPage } from "./gkc-page.mjs";
+import { ensureSdkChrome } from "./chrome.mjs";
 
 const STEALTH_INIT = `
   Object.defineProperty(navigator, "webdriver", { get: () => undefined });
@@ -33,13 +34,28 @@ async function launchPersistent() {
   return { context, browser: null, attached: false, mode: "playwright" };
 }
 
+/**
+ * Where Chrome's debugging endpoint is, from what GKC_CDP_PORT / GKC_CDP_URL holds:
+ *   "9222"                 → this computer, that port
+ *   "http://…" / "ws://…"  → used as it is
+ *   "localhost:9222"       → http:// is put in front
+ * (Anything that did not start with "http" used to be glued behind "http://127.0.0.1:",
+ * so a ws:// address or a host:port could never connect.)
+ */
+export function cdpEndpoint(raw) {
+  const value = String(raw ?? "").trim();
+  if (/^(https?|wss?):\/\//i.test(value)) return value;
+  if (/^\d+$/.test(value)) return `http://127.0.0.1:${value}`;
+  return `http://${value}`;
+}
+
 async function tryConnectCdp(cdpRaw) {
-  const url = cdpRaw.startsWith("http") ? cdpRaw : `http://127.0.0.1:${cdpRaw}`;
+  const url = cdpEndpoint(cdpRaw);
   log(`Connecting to Chrome at ${url} …`);
   const browser = await chromium.connectOverCDP(url);
   const contexts = browser.contexts();
   if (contexts.length === 0) {
-    throw new Error("CDP connected but Chrome returned no contexts — close Chrome and run launch-chrome-debug.ps1");
+    throw new Error("Connected to Chrome, but it has no window to use — close that Chrome completely, then start it again with --remote-debugging-port=9222 (or unset GKC_CDP_PORT / GKC_CDP_URL so the SDK starts its own Chrome)");
   }
   // Prefer the context that already has a Gimkit HOST/edit tab open.
   let context = contexts[0];
@@ -50,7 +66,7 @@ async function tryConnectCdp(cdpRaw) {
     }
   }
   log(`CDP attached: ${contexts.length} context(s), ${browser.contexts().flatMap((c) => c.pages()).length} tab(s)`);
-  return { context, browser, attached: true, mode: "cdp" };
+  return { context, browser, attached: true, mode: "cdp", cdp: url };
 }
 
 export async function launchGimkitBrowser() {
@@ -61,9 +77,21 @@ export async function launchGimkitBrowser() {
       return await tryConnectCdp(String(cdp));
     } catch (err) {
       log(`CDP connect failed: ${err.message}`);
-      log("Chrome must be running WITH --remote-debugging-port BEFORE you start the bot.");
-      log("Run: powershell -ExecutionPolicy Bypass -File launch-chrome-debug.ps1");
-      log("Falling back to Playwright Chrome (use email login, not Google).");
+      log(`Nothing answered at ${cdp} — using the SDK's own Chrome instead.`);
+    }
+  }
+
+  // Default: the SDK's own Chrome — a normally started Chrome on the SDK profile that
+  // stays open between runs (the map stays loaded, Google sign-in works). GKC_LAUNCHER=playwright
+  // keeps the old behaviour of a Chrome that lives and dies with this process.
+  if (process.env.GKC_LAUNCHER !== "playwright") {
+    try {
+      const { port, reused } = await ensureSdkChrome({ profileDir: CONFIG.profileDir, url: process.env.GKC_HOST_URL || CONFIG.creativeUrl, headless: process.env.GKC_HEADLESS === "1" });
+      log(reused ? `Using the SDK Chrome that is already open (port ${port})` : `Started Chrome with the SDK profile ${CONFIG.profileDir} (port ${port})`);
+      return await tryConnectCdp(String(port));
+    } catch (err) {
+      log(`Could not use the SDK Chrome: ${err.message}`);
+      log("Falling back to a Playwright-launched Chrome (use email login there, not Google).");
     }
   }
 
@@ -74,7 +102,8 @@ export async function launchGimkitBrowser() {
 async function discoverHostUrlViaCdp(cdpRaw) {
   if (!cdpRaw) return null;
   try {
-    const base = String(cdpRaw).startsWith("http") ? String(cdpRaw) : `http://127.0.0.1:${cdpRaw}`;
+    const base = cdpEndpoint(cdpRaw).replace(/\/+$/, "");
+    if (!/^https?:/i.test(base)) return null; // the tab list is only served over http
     const res = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(4000) });
     const list = await res.json();
     const pages = (list || []).filter((t) => t.type === "page" && t.url);
@@ -95,16 +124,11 @@ export async function connectAndOpenGimkit() {
   // If Playwright didn't land on a real build tab, find the HOST map via the raw
   // CDP endpoint and navigate our controllable page straight to it.
   if (!/gimkit\.com\/(host|edit)\b/i.test(page.url() || "")) {
-    const cdp = process.env.GKC_CDP_URL || process.env.GKC_CDP_PORT;
+    const cdp = session.cdp || process.env.GKC_CDP_URL || process.env.GKC_CDP_PORT;
     const hostUrl = await discoverHostUrlViaCdp(cdp);
-    if (hostUrl) {
-      log(`Discovered HOST map via CDP → ${hostUrl}`);
-      await page.goto(hostUrl, { waitUntil: "domcontentloaded", timeout: 120000 });
-      await page.waitForTimeout(2500);
-      log(`Now at: ${page.url()}`);
-    } else {
-      page = await ensureGimkitPage(session.context, page);
-    }
+    if (hostUrl) log(`Discovered HOST map via CDP → ${hostUrl}`);
+    // Never navigate a tab that is on some other site: a new tab is opened instead.
+    page = await ensureGimkitPage(session.context, page, hostUrl);
   }
   return { ...session, page, pagesSource: src };
 }

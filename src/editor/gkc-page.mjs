@@ -32,10 +32,7 @@ export function pickCreativePage(src) {
   scored.sort((a, b) => b.score - a.score);
 
   const best = scored[0];
-  if (best && best.score > -50) return best.page;
-
-  const gimkit = scored.find((s) => /gimkit\.com/i.test(s.url));
-  if (gimkit) return gimkit.page;
+  if (best && best.score > 0) return best.page;
 
   return pages.find((p) => p.url() && p.url() !== "about:blank") || pages[0];
 }
@@ -46,21 +43,29 @@ function resolveStartUrl() {
   return CONFIG.creativeUrl;
 }
 
-export async function ensureGimkitPage(context, preferredPage) {
+/** True for a URL on gimkit.com (the host, not a path or query that merely mentions it). */
+export function isGimkitUrl(url) {
+  try {
+    return /(^|\.)gimkit\.com$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureGimkitPage(context, preferredPage, targetUrl = null) {
   let page = preferredPage || pickCreativePage(context);
   if (!page) {
     page = await context.newPage();
   }
 
   let url = page.url() || "";
-  const needsNav =
-    !url ||
-    url === "about:blank" ||
-    /^chrome:/i.test(url) ||
-    !/gimkit\.com/i.test(url);
+  const empty = !url || url === "about:blank" || /^chrome(-search)?:\/\/(newtab|new-tab-page|local-ntp)/i.test(url);
+  const needsNav = empty || !isGimkitUrl(url) || (targetUrl && url !== targetUrl);
 
   if (needsNav) {
-    const target = resolveStartUrl();
+    // A tab on another site belongs to the person using this Chrome: leave it, open our own.
+    if (!empty && !isGimkitUrl(url)) page = await context.newPage();
+    const target = targetUrl || resolveStartUrl();
     log(`Opening Gimkit (was "${url || "blank"}") → ${target}`);
     await page.goto(target, { waitUntil: "domcontentloaded", timeout: 120000 });
     await page.waitForTimeout(2000);

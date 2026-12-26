@@ -1,6 +1,6 @@
 /**
- * Block programs: write Gimkit block code as text, compile to an AST, build it
- * in the device's Blockly workspace via the Blockly API (no mouse dragging).
+ * Block programs: write Gimkit block code as text and parse it to an AST. The AST is
+ * compiled offline (src/blockjson.mjs) into the exact JSON Gimkit's block editor saves.
  *
  * Text syntax (one statement per line or `;`-separated):
  *
@@ -16,11 +16,21 @@
  *   broadcast "nn-done"                   // Broadcast Message On Channel
  *   relu H1                               // sugar: if H1 < 0 then set H1 = 0
  *   var X                                 // declare a variable read before it is set
- *   block "Add Activity Feed Item For All Players" "Hello"   // any Gimkit block by its name
+ *   block "Add Activity Feed Item For Everyone" "Hello"      // any Gimkit block by its name
  *   # comment  |  // comment
  *
- * Functions: round floor ceil abs sqrt random(a,b) text(x) number(x) len(x)
- * Player data: player.name player.team player.score ("Triggering Player's ...")
+ *   X += 1 ; X -= 2 ; change X by 3       // "change X by" block
+ *   property score += 10                  // read-modify-write a property
+ *   notify("Title", "Body")               // any statement block as a call (see README)
+ *   feed("Hello everyone")                // activity feed (feed_player / feed_host)
+ *
+ * Operators: + - * / % ^   < > <= >= == !=   and or not
+ * Functions: round floor ceil abs sqrt neg ln log10 exp pow10 sin cos tan asin acos atan
+ *   random(a,b) text(x) number(x) len(x) commas(n)
+ *   iseven isodd isprime iswhole ispositive isnegative divisible(a,b)
+ *   substr(s,from,to) charat(s,i) firstchar(s) lastchar(s) randomchar(s) indexof(s,x) lastindexof(s,x)
+ *   teamscore(n) islive() isassignment() gametime()   — plus any value block by name: get_minutes()
+ * Player data: player.name .id .team .score .health .shield ; other.name .team .id .prop("x")
  *
  * Identifiers: bare `A` = variable, `{name}` or prop(name) = Property device.
  * Anything goes inside braces: {weight1-1} {Forward Pass} {Score ✓}. Bare
@@ -28,7 +38,8 @@
  * is `weight1 - 1`, which the linter rejects (variable never assigned).
  */
 
-import { BLOCKLY_SHIM } from "./editor/blockly-shim.mjs";
+import { compileProgram } from "./blockjson.mjs";
+import { blockSpec, findBlockType, norm } from "./catalog.mjs";
 
 // Inner text of `{...}` that counts as a property reference (vs. an if-block body):
 // starts with a non-space, contains no `{ } = ;` or newline (statement bodies do).
@@ -38,17 +49,105 @@ export const PROP_REF_RE = /\{[^\s{}=;\n][^{}=;\n]*\}/g;
 /** Gimkit's per-workspace block cap (documented "75 blocks per block code"). */
 export const BLOCK_CAP = 75;
 
-const KEYWORDS = new Set(["if", "else", "then", "set", "let", "var", "declare", "property", "prop", "relu", "broadcast", "text", "block", "and", "or", "not", "true", "false", "settext"]);
+const KEYWORDS = new Set(["if", "else", "then", "set", "let", "var", "declare", "property", "prop", "relu", "broadcast", "text", "block", "and", "or", "not", "true", "false", "settext", "other", "player"]);
 const TEXT_FUNCS = new Set(["text", "str", "tostring"]);
 
+/** name(x) → one-argument blocks. */
+const FN1 = {
+  round: "round", floor: "floor", ceil: "ceil", abs: "abs", sqrt: "sqrt", neg: "neg", ln: "ln", log10: "log10", exp: "exp", pow10: "pow10",
+  sin: "sin", cos: "cos", tan: "tan", asin: "asin", acos: "acos", atan: "atan",
+  len: "len", length: "len", commas: "commas", firstchar: "firstchar", lastchar: "lastchar", randomchar: "randomchar", teamscore: "teamscore",
+};
+const FN2 = { random: "random", randint: "random", charat: "charat", char: "charat", letter: "charat", indexof: "indexof", find: "indexof", lastindexof: "lastindexof", findlast: "lastindexof", divisible: "divisible", isdivisible: "divisible" };
+const NUMBER_TESTS = { iseven: "even", isodd: "odd", isprime: "prime", iswhole: "whole", ispositive: "positive", isnegative: "negative" };
+const GAME_FUNCS = { islive: "live", isassignment: "assignment", gametime: "seconds", secondsintogame: "seconds" };
+const PLAYER_FIELDS = { name: "name", id: "id", team: "team", teamnumber: "team", score: "score", health: "health", shield: "shield" };
+const OTHER_FIELDS = { name: "name", id: "id", team: "team", teamnumber: "team" };
+/** Short names for device value blocks: minutes() → "Get Minutes". Any block also works by its own name. */
+const VALUE_BLOCK_ALIASES = {
+  minutes: "get_minutes", seconds: "get_seconds", timeleft: "get_time_left_formatted", playercount: "get_player_count",
+  playerx: "player_position_detector_player_x_position", playery: "player_position_detector_player_y_position",
+  amount: "get_amount", zombies: "active_zombies_count", prophealth: "get_current_prop_health", prophealthpercent: "get_current_prop_health_percent",
+  propmaxhealth: "get_max_prop_health", action: "get_called_action_name",
+};
+/** Short names for statement blocks: notify("a", "b") → "Send Notification". */
+const STATEMENT_BLOCK_ALIASES = {
+  notify: "send_custom_notification", damage: "damage_custom", heal: "grant_health_custom", image: "set_image", framecolor: "set_frame_color",
+  textcolor: "set_text_color", header: "set_header", content: "set_content", objective: "set_assignment_objective",
+  percent: "set_percentage_complete", addpercent: "increment_percentage_complete",
+};
+const FEED_CALLS = { feed: "everyone", feedall: "everyone", feedplayer: "player", feedhost: "host" };
+
+// ---------------------------------------------------------------- where things are in the text
+/**
+ * The place of offset `pos` in `src`: its line (1 = the first line of src), its column in
+ * that line, and the text of the line (only the part between `from` and `to`, the program).
+ */
+function locate(src, pos, from = 0, to = src.length) {
+  const p = Math.max(0, Math.min(pos, src.length));
+  const lineStart = p === 0 ? 0 : src.lastIndexOf("\n", p - 1) + 1;
+  let lineEnd = src.indexOf("\n", p);
+  if (lineEnd < 0) lineEnd = src.length;
+  let line = 1;
+  for (let i = 0; i < lineStart; i += 1) if (src[i] === "\n") line += 1;
+  return { line, column: p - lineStart + 1, text: src.slice(Math.max(lineStart, from), Math.max(lineStart, from, Math.min(lineEnd, to))).trim() };
+}
+
+/**
+ * An error at a known place of the program text. The message ends with the line and its
+ * text; `line`, `lineText` and `plain` (the message without that ending) are also on the
+ * error, for a caller that knows the line's number in a larger file.
+ */
+function sourceError(msg, src, pos, from = 0, to = src.length) {
+  const at = locate(src, pos, from, to);
+  const err = new Error(`${msg} (line ${at.line}: "${at.text}")`);
+  err.plain = msg;
+  err.line = at.line;
+  err.lineText = at.text;
+  return err;
+}
+
+/** A number written out in full (JavaScript would print 1e+21 or 1e-7, which the language does not read). */
+function plainNumber(n) {
+  const text = String(n);
+  const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (!m) return text;
+  const [, sign, whole, fraction = "", exponent] = m;
+  const shift = Number(exponent);
+  const digits = whole + fraction;
+  if (shift < 0) return `${sign}0.${"0".repeat(Math.max(0, -shift - whole.length))}${digits}`;
+  if (shift >= fraction.length) return sign + digits + "0".repeat(shift - fraction.length);
+  return `${sign}${digits.slice(0, whole.length + shift)}.${digits.slice(whole.length + shift)}`;
+}
+
+/**
+ * Where each parsed statement came from: { src, pos, end } (offsets of its first and last
+ * character in the text it was parsed from). Kept beside the syntax tree, not in it, so the
+ * tree stays plain data; a statement built by hand simply has no entry.
+ */
+const ORIGIN = new WeakMap();
+
+/** The line a statement starts on, counted from the first line of the text it was parsed from (null if unknown). */
+function statementLine(statement) {
+  const o = statement && typeof statement === "object" ? ORIGIN.get(statement) : null;
+  return o ? locate(o.src, o.pos).line : null;
+}
+
+/** A statement in the words it was written with (its first line); written back from the tree when that is not known. */
+function describeStatement(statement) {
+  const o = statement && typeof statement === "object" ? ORIGIN.get(statement) : null;
+  const written = o ? o.src.slice(o.pos, o.end).split("\n")[0].trim() : "";
+  return written || formatProgram({ statements: [statement] }).split("\n")[0];
+}
+
 // ---------------------------------------------------------------- tokenizer
-function readString(s, i) {
+function readString(s, i, to, from) {
   const q = s[i];
   let out = "";
   let j = i + 1;
-  while (j < s.length) {
+  while (j < to) {
     const ch = s[j];
-    if (ch === "\\" && j + 1 < s.length) {
+    if (ch === "\\" && j + 1 < to) {
       const nx = s[j + 1];
       out += nx === "n" ? "\n" : nx === "t" ? "\t" : nx;
       j += 2;
@@ -59,15 +158,16 @@ function readString(s, i) {
     out += ch;
     j += 1;
   }
-  throw new Error(`Unclosed string starting at column ${i + 1}`);
+  throw sourceError(`Unclosed string starting at column ${locate(s, i).column}`, s, i, from, to);
 }
 
-function tokenize(src) {
+/** Tokens of s[from..to). Positions count from the start of s, so errors can name the real line and column. */
+function tokenize(src, from = 0, to = String(src).length) {
   const tokens = [];
-  let i = 0;
+  let i = from;
   const s = String(src);
   const push = (t, v, start) => tokens.push({ t, v, pos: start, end: i });
-  while (i < s.length) {
+  while (i < to) {
     const ch = s[i];
     const start = i;
     if (ch === "\n") {
@@ -79,14 +179,14 @@ function tokenize(src) {
       i += 1;
       continue;
     }
-    if ((ch === "/" && s[i + 1] === "/") || (ch === "#" && (i === 0 || /[\s;]/.test(s[i - 1])))) {
-      while (i < s.length && s[i] !== "\n") i += 1;
+    if ((ch === "/" && s[i + 1] === "/") || (ch === "#" && (i === from || /[\s;]/.test(s[i - 1])))) {
+      while (i < to && s[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "{") {
       const end = s.indexOf("}", i);
-      const inner = end < 0 ? "" : s.slice(i + 1, end);
-      if (end >= 0 && PROP_REF_INNER.test(inner)) {
+      const inner = end < 0 || end >= to ? "" : s.slice(i + 1, end);
+      if (end >= 0 && end < to && PROP_REF_INNER.test(inner)) {
         i = end + 1;
         push("prop", inner.trim(), start);
         continue;
@@ -96,29 +196,34 @@ function tokenize(src) {
       continue;
     }
     if (ch === '"' || ch === "'") {
-      const r = readString(s, i);
+      const r = readString(s, i, to, from);
       i = r.end;
       push("str", r.value, start);
       continue;
     }
     if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(s[i + 1] || ""))) {
       let j = i;
-      while (j < s.length && /[0-9.]/.test(s[j])) j += 1;
+      while (j < to && /[0-9.]/.test(s[j])) j += 1;
       const raw = s.slice(i, j);
       const n = Number(raw);
-      if (!Number.isFinite(n)) throw new Error(`Bad number "${raw}"`);
+      if (!Number.isFinite(n)) throw sourceError(`Bad number "${raw}" — write it with digits and at most one point, like 12 or 1.5`, s, i, from, to);
       i = j;
       push("num", n, start);
       continue;
     }
     if (/[A-Za-z_]/.test(ch)) {
       let j = i;
-      while (j < s.length && /[A-Za-z0-9_]/.test(s[j])) j += 1;
+      while (j < to && /[A-Za-z0-9_]/.test(s[j])) j += 1;
       i = j;
       push("id", s.slice(start, j), start);
       continue;
     }
-    const two = s.slice(i, i + 2);
+    const two = s.slice(i, Math.min(i + 2, to));
+    if (two === "+=" || two === "-=") {
+      i += 2;
+      push("op", two, start);
+      continue;
+    }
     if (["<=", ">=", "==", "!=", "<>", "&&", "||"].includes(two)) {
       i += 2;
       push("op", two === "<>" ? "!=" : two === "&&" ? "and" : two === "||" ? "or" : two, start);
@@ -134,12 +239,12 @@ function tokenize(src) {
       push("op", "not", start);
       continue;
     }
-    if ("+-*/%()<>=,;}".includes(ch)) {
+    if ("+-*/%^()<>=,;}".includes(ch)) {
       i += 1;
       push("op", ch, start);
       continue;
     }
-    throw new Error(`Unexpected character "${ch}" at column ${i + 1}`);
+    throw sourceError(`Unexpected character "${ch}" at column ${locate(s, i).column}`, s, i, from, to);
   }
   push("eof", null, i);
   return tokens;
@@ -150,20 +255,18 @@ function tokenize(src) {
 export function isTextExpr(e, propTypes = null) {
   if (!Array.isArray(e)) return false;
   const k = e[0];
-  if (k === "text" || k === "join" || k === "tostr") return true;
-  if (k === "player" && e[1] === "name") return true;
   if (k === "prop" && propTypes) {
     const t = propTypes.get ? propTypes.get(e[1]) : propTypes[e[1]];
     return /text/i.test(t || "");
   }
-  return false;
+  return exprType(e, null) === "text";
 }
 
 /** Rewrite `+` into `join` wherever an operand is text-typed (bottom-up). */
 export function retypeExpr(e, propTypes = null) {
   if (!Array.isArray(e)) return e;
   const k = e[0];
-  if (k === "num" || k === "text" || k === "bool" || k === "prop" || k === "var" || k === "player") return e;
+  if (LEAF.has(k)) return e;
   const out = [k, ...e.slice(1).map((c) => (Array.isArray(c) ? retypeExpr(c, propTypes) : c))];
   if (k === "+" && (isTextExpr(out[1], propTypes) || isTextExpr(out[2], propTypes))) out[0] = "join";
   return out;
@@ -178,7 +281,10 @@ export function retypeProgram(program, propTypes = null) {
       if (c.then) c.then = visit(c.then);
       if (c.else) c.else = visit(c.else);
       if (c.args) c.args = c.args.map((a) => ({ ...a, expr: retypeExpr(a.expr, propTypes) }));
-      return c;
+      // X += "text" / property p += "text" only become joins once the types are known.
+      const out = c.op === "change" && isTextExpr(c.expr, propTypes) ? { op: "setVar", name: c.name, expr: ["join", ["var", c.name], c.expr] } : c;
+      if (ORIGIN.has(s)) ORIGIN.set(out, ORIGIN.get(s)); // the copy was written in the same place
+      return out;
     });
   return { statements: visit(program.statements) };
 }
@@ -187,9 +293,12 @@ export function retypeProgram(program, propTypes = null) {
 const CMP_OPS = ["<", ">", "<=", ">=", "==", "!=", "="];
 
 class Parser {
-  constructor(src) {
+  /** Parses src[from..to); positions, lines and columns in errors count from the start of src. */
+  constructor(src, from = 0, to = null) {
     this.src = String(src);
-    this.toks = tokenize(this.src);
+    this.from = Math.max(0, from);
+    this.to = to == null ? this.src.length : Math.min(to, this.src.length);
+    this.toks = tokenize(this.src, this.from, this.to);
     this.i = 0;
   }
   peek(off = 0) {
@@ -220,12 +329,7 @@ class Parser {
     return `"${tok.v}"`;
   }
   error(msg, tok = this.peek()) {
-    const lineStart = this.src.lastIndexOf("\n", Math.max(0, tok.pos - 1)) + 1;
-    let lineEnd = this.src.indexOf("\n", tok.pos);
-    if (lineEnd < 0) lineEnd = this.src.length;
-    const lineNo = this.src.slice(0, tok.pos).split("\n").length;
-    const lineText = this.src.slice(lineStart, lineEnd).trim();
-    return new Error(`${msg} (line ${lineNo}: "${lineText}")`);
+    return sourceError(msg, this.src, tok.pos, this.from, this.to);
   }
   skipSeparators() {
     while (this.peek().t === "nl" || this.isOp(";")) this.next();
@@ -238,6 +342,10 @@ class Parser {
   atStatementEnd() {
     const p = this.peek();
     return p.t === "eof" || p.t === "nl" || this.isOp(";") || this.isOp("}");
+  }
+  /** End of an unquoted run of words (a channel name, a block's arguments): also stops at `else`. */
+  atBareEnd() {
+    return this.atStatementEnd() || this.isKw("else");
   }
 
   // ---- expressions: or → and → not → comparison → sum → term → unary → primary
@@ -305,13 +413,22 @@ class Parser {
       this.next();
       const e = this.parseUnary();
       if (e[0] === "num") return ["num", -e[1]];
-      return ["-", ["num", 0], e];
+      return ["neg", e];
     }
     if (this.isOp("+")) {
       this.next();
       return this.parseUnary();
     }
-    return this.parsePrimary();
+    return this.parsePower();
+  }
+  /** a ^ b, right-associative, binds tighter than unary minus: -2 ^ 2 is -(2 ^ 2). */
+  parsePower() {
+    const base = this.parsePrimary();
+    if (this.isOp("^")) {
+      this.next();
+      return ["^", base, this.parseUnary()];
+    }
+    return base;
   }
   parseArgs(nameTok) {
     this.eatOp("(");
@@ -328,7 +445,19 @@ class Parser {
   }
   parsePrimary() {
     const p = this.next();
-    if (p.t === "num") return ["num", p.v];
+    if (p.t === "num") {
+      // 1e5, 2x, 5px: letters stuck to a number.
+      const glued = this.peek();
+      if (glued.t === "id" && glued.pos === p.end) {
+        const sci = /^(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+/.exec(this.src.slice(p.pos, this.to));
+        const full = sci && Number.isFinite(Number(sci[0])) ? plainNumber(Number(sci[0])) : "";
+        if (sci && full && full.length <= 40) throw this.error(`A number is written out in full: write ${full}, not ${sci[0]}`, p);
+        if (sci) throw this.error(`A number is written out in full, with digits only — "${sci[0]}" is not read as a number`, p);
+        const raw = this.src.slice(p.pos, glued.end);
+        throw this.error(`"${raw}" is not a number — a number is written with digits only, like 5 or 2.5 (for ${this.src.slice(p.pos, p.end)} times ${glued.v} write ${this.src.slice(p.pos, p.end)} * ${glued.v})`, p);
+      }
+      return ["num", p.v];
+    }
     if (p.t === "prop") return ["prop", p.v];
     if (p.t === "str") return ["text", p.v];
     if (p.t === "op" && p.v === "(") {
@@ -348,15 +477,30 @@ class Parser {
         if (lower === "prop" || lower === "property" || lower === "get") {
           need(1);
           const a = args[0];
-          return ["prop", a[0] === "prop" || a[0] === "var" || a[0] === "text" ? a[1] : String(a[1])];
+          if (!["prop", "var", "text"].includes(a[0])) {
+            throw this.error(`${name}() takes one property name — write {name}, or quote it: ${name}("weight1-1")`, p);
+          }
+          return ["prop", a[1]];
         }
-        if (["round", "floor", "ceil", "abs", "sqrt"].includes(lower)) {
+        if (FN1[lower]) {
           need(1);
-          return [lower, args[0]];
+          return [FN1[lower], args[0]];
         }
-        if (lower === "random" || lower === "randint") {
+        if (FN2[lower]) {
           need(2);
-          return ["random", args[0], args[1]];
+          return [FN2[lower], args[0], args[1]];
+        }
+        if (NUMBER_TESTS[lower]) {
+          need(1);
+          return ["is", NUMBER_TESTS[lower], args[0]];
+        }
+        if (GAME_FUNCS[lower]) {
+          need(0);
+          return ["game", GAME_FUNCS[lower]];
+        }
+        if (lower === "substr" || lower === "substring") {
+          need(3);
+          return ["substr", args[0], args[1], args[2]];
         }
         if (TEXT_FUNCS.has(lower)) {
           need(1);
@@ -366,25 +510,34 @@ class Parser {
           need(1);
           return ["tonum", args[0]];
         }
-        if (lower === "len" || lower === "length") {
-          need(1);
-          return ["len", args[0]];
-        }
         if (lower === "max" || lower === "min") {
           throw this.error(
             `${name}() has no Gimkit block. Use an if instead: "set X = a" then "if X ${lower === "max" ? "<" : ">"} b then set X = b" (or "relu X" for max(X, 0))`,
             p,
           );
         }
-        throw this.error(`Unknown function ${name}() — known: round floor ceil abs sqrt random text number len prop`, p);
+        // Any value block, by short alias, by its type id, or by the words on it: get_minutes()
+        const blockType = VALUE_BLOCK_ALIASES[norm(name)] || findBlockType(name);
+        const spec = blockType ? blockSpec(blockType) : null;
+        if (spec && spec.out !== undefined) return ["call", blockType, ...args];
+        if (spec) throw this.error(`${name}() is a statement block, not a value — put it on its own line`, p);
+        throw this.error(`Unknown function ${name}() — known: round floor ceil abs sqrt neg ln log10 exp pow10 sin cos tan random text number len commas substr charat indexof iseven isprime divisible teamscore islive gametime prop, or any value block by name`, p);
       }
-      if (lower === "player" && this.isOp(".")) {
+      if ((lower === "player" || lower === "other") && this.isOp(".")) {
         this.next();
         const f = this.next();
         const field = (f.v || "").toString().toLowerCase();
-        const map = { name: "name", team: "team", teamnumber: "team", score: "score" };
-        if (f.t !== "id" || !map[field]) throw this.error(`Unknown player field "${f.v}" — use player.name, player.team or player.score`, f);
-        return ["player", map[field]];
+        if (lower === "other" && (field === "prop" || field === "property") && this.isOp("(")) {
+          const args = this.parseArgs(f);
+          if (args.length !== 1) throw this.error("other.prop() takes exactly 1 argument", f);
+          const a = args[0];
+          return ["otherprop", a[0] === "var" || a[0] === "prop" ? ["text", a[1]] : a];
+        }
+        const map = lower === "player" ? PLAYER_FIELDS : OTHER_FIELDS;
+        if (f.t !== "id" || !map[field]) {
+          throw this.error(`Unknown ${lower} field "${f.v}" — use ${lower === "player" ? "player.name, .id, .team, .score, .health or .shield" : 'other.name, .id, .team or .prop("name")'}`, f);
+        }
+        return [lower, map[field]];
       }
       if (KEYWORDS.has(lower)) throw this.error(`Unexpected keyword "${name}" inside an expression`, p);
       return ["var", name];
@@ -421,8 +574,9 @@ class Parser {
   parseBody(what) {
     const p = this.peek();
     if (p.t === "prop") {
+      // A one-statement body like {broadcast go} reads as a {property} name to the tokenizer.
       this.next();
-      return parseProgram(p.v, { lint: false }).statements;
+      return new Parser(this.src, p.pos + 1, p.end - 1).parseStatements(false);
     }
     this.eatOp("{", `to start the ${what} body`);
     const body = this.parseStatements(true);
@@ -439,7 +593,17 @@ class Parser {
     }
     return false;
   }
+  /** One statement; where it was written is remembered for messages (see ORIGIN). */
   parseStatement() {
+    const first = this.peek();
+    const s = this.parseStatementBody();
+    if (s && typeof s === "object") {
+      const last = this.toks[this.i - 1] || first;
+      ORIGIN.set(s, { src: this.src, pos: first.pos, end: Math.max(first.end, last.end) });
+    }
+    return s;
+  }
+  parseStatementBody() {
     const p = this.peek();
     if (p.t !== "id") {
       if (p.t === "prop") throw this.error(`Cannot assign to {${p.v}} like that — write "property ${p.v} = <expr>"`, p);
@@ -448,11 +612,31 @@ class Parser {
     const kw = p.v.toLowerCase();
     const nextIsEq = this.peek(1).t === "op" && this.peek(1).v === "=";
 
+    if (p.t === "id" && this.peek(1).t === "op" && (this.peek(1).v === "+=" || this.peek(1).v === "-=") && !KEYWORDS.has(kw)) {
+      const id = this.next();
+      const op = this.next().v;
+      return this.changeStatement(id.v, op, this.parseExpr());
+    }
+    if (kw === "change" && this.peek(1).t === "id" && this.peek(2).t === "id" && this.peek(2).v.toLowerCase() === "by") {
+      this.next();
+      const id = this.next();
+      this.next();
+      return this.changeStatement(id.v, "+=", this.parseExpr());
+    }
+    if (kw === "other" && this.peek(1).t === "id" && ["property", "prop", "broadcast"].includes(this.peek(1).v.toLowerCase())) {
+      this.next();
+      const s = this.parseStatement();
+      s.other = true;
+      return s;
+    }
     if (kw === "relu") {
       this.next();
       const id = this.next();
       if (id.t !== "id") throw this.error(`relu needs a variable name, found ${this.describe(id)}`, id);
-      return { op: "if", cond: ["cmp", "<", ["var", id.v], ["num", 0]], then: [{ op: "setVar", name: id.v, expr: ["num", 0] }] };
+      // The statement inside was not written by anyone: a message about it shows "relu X" too.
+      const clamp = { op: "setVar", name: id.v, expr: ["num", 0] };
+      ORIGIN.set(clamp, { src: this.src, pos: p.pos, end: id.end });
+      return { op: "if", cond: ["cmp", "<", ["var", id.v], ["num", 0]], then: [clamp] };
     }
     if (kw === "if") return this.parseIf();
     if (kw === "else") throw this.error('"else" without a matching if', p);
@@ -490,16 +674,30 @@ class Parser {
       if (this.isKw("on")) this.next();
       if (this.isKw("channel")) this.next();
       const first = this.peek();
-      if (first.t === "str" || first.t === "prop") {
+      const second = this.peek(1);
+      // A computed channel: broadcast ("room-" + {n})  or  broadcast "room-" + {n}  or  broadcast {n}
+      // ({n} is the VALUE of the property, as everywhere else in the language).
+      if (this.isOp("(") || first.t === "prop" || (first.t === "str" && second.t === "op" && second.v === "+")) {
+        const expr = retypeExpr(["join", ["text", ""], this.parseExpr()]);
+        const only = expr[2];
+        if (only[0] === "text") return { op: "broadcast", channel: only[1] };
+        return { op: "broadcast", expr: only[0] === "join" || exprType(only) === "text" ? only : ["tostr", only] };
+      }
+      if (first.t === "str") {
         this.next();
         return { op: "broadcast", channel: first.v };
       }
       if (first.t !== "id" && first.t !== "num") throw this.error("broadcast needs a channel name", first);
-      while (!this.atStatementEnd()) this.next();
+      while (!this.atBareEnd()) this.next();
       return { op: "broadcast", channel: this.rawSince(first) };
     }
 
-    if (kw === "block" || kw === "call") return this.parseGenericBlock();
+    // `block "Name" …`; anything else after the word gets the message that says to quote the name
+    // (but `block = 1` and `block(…)` are still an assignment and a call).
+    if ((kw === "block" || kw === "call") && !nextIsEq && !(this.peek(1).t === "op" && this.peek(1).v === "(")) return this.parseGenericBlock();
+
+    // A statement block written as a call: notify("Title", "Body"), grant(), set_image("https://…")
+    if (this.peek(1).t === "op" && this.peek(1).v === "(" && !nextIsEq) return this.parseCallStatement();
 
     // Bare assignment: `A = expr`
     if (nextIsEq) {
@@ -511,6 +709,42 @@ class Parser {
 
     throw this.error(`Cannot parse block statement starting with "${p.v}"`, p);
   }
+  changeStatement(name, op, rhs) {
+    if (KEYWORDS.has(name.toLowerCase())) throw this.error(`"${name}" is a keyword and cannot be a variable name`);
+    const expr = retypeExpr(rhs);
+    // Text cannot go into "change X by": X += "a" appends instead.
+    if (isTextExpr(expr)) {
+      if (op === "-=") throw this.error(`Cannot subtract text from "${name}"`);
+      return { op: "setVar", name, expr: ["join", ["var", name], expr] };
+    }
+    return { op: "change", name, expr: op === "-=" ? (expr[0] === "num" ? ["num", -expr[1]] : ["neg", expr]) : expr };
+  }
+  /** name(args…) on its own line: a statement block by alias, type id or the words on it. */
+  parseCallStatement() {
+    const nameTok = this.next();
+    const lower = norm(nameTok.v);
+    const args = this.parseArgs(nameTok).map((e) => retypeExpr(e));
+    const need = (n) => {
+      if (args.length !== n) throw this.error(`${nameTok.v}() takes exactly ${n} argument${n === 1 ? "" : "s"}`, nameTok);
+    };
+    if (FEED_CALLS[lower]) {
+      need(1);
+      return { op: "feed", target: FEED_CALLS[lower], expr: args[0] };
+    }
+    if (lower === "settext") {
+      need(1);
+      return { op: "setText", expr: args[0] };
+    }
+    if (lower === "grant") {
+      if (args.length > 1) throw this.error("grant() takes no argument, or the amount", nameTok);
+      return { op: "block", name: args.length ? "grant_custom" : "grant", args: args.map((expr) => ({ expr })) };
+    }
+    const type = STATEMENT_BLOCK_ALIASES[lower] || findBlockType(nameTok.v);
+    const spec = type ? blockSpec(type) : null;
+    if (!spec) throw this.error(`Cannot parse block statement starting with "${nameTok.v}" — no statement block has that name`, nameTok);
+    if (spec.out !== undefined) throw this.error(`${nameTok.v}() is a value, not a statement — use it in an expression (set X = ${nameTok.v}(…))`, nameTok);
+    return { op: "block", name: type, args: args.map((expr) => ({ expr })) };
+  }
   parseSetProperty() {
     const kwTok = this.next(); // property | prop
     const first = this.peek();
@@ -520,9 +754,14 @@ class Parser {
       name = first.v;
     } else {
       if (first.t !== "id" && first.t !== "num") throw this.error("property needs a name", first);
-      while (!this.isOp("=") && !["eof", "nl"].includes(this.peek().t)) this.next();
+      while (!this.isOp("=") && !this.isOp("+=") && !this.isOp("-=") && !["eof", "nl"].includes(this.peek().t)) this.next();
       name = this.rawSince(first);
       if (!name) throw this.error("property needs a name", kwTok);
+    }
+    if (this.isOp("+=") || this.isOp("-=")) {
+      // property score += 10  →  Set Property "score" = Get Property "score" + 10
+      const op = this.next().v[0];
+      return { op: "setProp", prop: name, expr: retypeExpr([op, ["prop", name], this.parseExpr()]) };
     }
     this.eatOp("=", `after property name "${name}"`);
     const expr = retypeExpr(this.parseExpr());
@@ -533,9 +772,9 @@ class Parser {
   parseGenericBlock() {
     const kwTok = this.next();
     const nameTok = this.next();
-    if (nameTok.t !== "str") throw this.error(`${kwTok.v} needs the block's visible name in quotes, e.g. block "Add Activity Feed Item For All Players" "Hi"`, nameTok);
+    if (nameTok.t !== "str") throw this.error(`${kwTok.v} needs the block's visible name in quotes, e.g. block "Add Activity Feed Item For Everyone" "Hi"`, nameTok);
     const args = [];
-    while (!this.atStatementEnd()) {
+    while (!this.atBareEnd()) {
       if (this.isOp(",")) {
         this.next();
         continue;
@@ -587,24 +826,42 @@ export function parseExpression(src) {
 /**
  * Parse a block program (text) → { statements: [...] }. Accepts an existing AST too.
  * Throws with line context on syntax errors and on lint errors (see lintProgram).
+ *
+ * `propTypes` (property name → "Number" | "Text" | "True/False"): the types are applied
+ * before the program is checked and the typed program is returned, so `{label} + 1` with a
+ * Text property is a join, as it is in a real build.
+ * `from` / `to`: parse only that part of `src` (a blocks body inside a larger text); lines
+ * and columns in errors still count from the start of `src`.
+ * A thrown error carries `line` (and `errors` / `errorLines` for lint errors) next to its message.
  */
-export function parseProgram(src, { lint = true, propTypes = null } = {}) {
+export function parseProgram(src, { lint = true, propTypes = null, device = null, appended = false, known = null, from = 0, to = null } = {}) {
   if (src && typeof src === "object" && Array.isArray(src.statements)) return src;
   if (Array.isArray(src)) return { statements: src };
-  const p = new Parser(src || "");
+  const p = new Parser(src || "", from, to);
   const statements = p.parseStatements(false);
-  const program = { statements };
+  let program = { statements };
+  if (propTypes) program = retypeProgram(program, propTypes);
   if (lint) {
-    const { errors } = lintProgram(program, { propTypes });
-    if (errors.length) throw new Error(errors.join("\n"));
+    const { errors, errorLines } = lintProgram(program, { propTypes, device, appended, known });
+    if (errors.length) {
+      const err = new Error(errors.join("\n"));
+      err.errors = errors;
+      err.errorLines = errorLines;
+      err.line = errorLines.find((n) => n != null) ?? null;
+      throw err;
+    }
   }
   return program;
 }
 
 // ---------------------------------------------------------------- lint
-const LEAF = new Set(["num", "text", "bool", "prop", "var", "player"]);
-const ARITH = new Set(["+", "-", "*", "/", "%"]);
-const NUMERIC_FUNCS = new Set(["round", "floor", "ceil", "abs", "sqrt", "random", "tonum", "len"]);
+const LEAF = new Set(["num", "text", "bool", "prop", "var", "player", "other", "game"]);
+const ARITH = new Set(["+", "-", "*", "/", "%", "^"]);
+/** One-number-in, number-out functions (their argument must be a number). */
+const MATH_FUNCS = new Set(["round", "floor", "ceil", "abs", "sqrt", "neg", "ln", "log10", "exp", "pow10", "sin", "cos", "tan", "asin", "acos", "atan"]);
+const NUMERIC_FUNCS = new Set([...MATH_FUNCS, "random", "tonum", "len", "indexof", "lastindexof", "teamscore"]);
+const TEXT_KINDS = new Set(["text", "join", "tostr", "substr", "charat", "firstchar", "lastchar", "randomchar", "commas"]);
+const BOOL_KINDS = new Set(["bool", "cmp", "and", "or", "not", "is", "divisible"]);
 
 export function walkExpr(e, fn) {
   if (!Array.isArray(e)) return;
@@ -618,9 +875,15 @@ export function exprType(e, propTypes = null) {
   if (!Array.isArray(e)) return null;
   const k = e[0];
   if (k === "num" || ARITH.has(k) || NUMERIC_FUNCS.has(k)) return "number";
-  if (k === "text" || k === "join" || k === "tostr") return "text";
-  if (k === "bool" || k === "cmp" || k === "and" || k === "or" || k === "not") return "bool";
-  if (k === "player") return e[1] === "name" ? "text" : "number";
+  if (TEXT_KINDS.has(k)) return "text";
+  if (BOOL_KINDS.has(k)) return "bool";
+  if (k === "player" || k === "other") return e[1] === "name" || e[1] === "id" ? "text" : "number";
+  if (k === "game") return e[1] === "seconds" ? "number" : "bool";
+  if (k === "call") {
+    const spec = blockSpec(e[1]);
+    const out = spec && Array.isArray(spec.out) && spec.out.length === 1 ? spec.out[0] : null;
+    return out === "Number" ? "number" : out === "String" ? "text" : out === "Boolean" ? "bool" : null;
+  }
   if (k === "prop" && propTypes) {
     const t = propTypes.get ? propTypes.get(e[1]) : propTypes[e[1]];
     if (/number/i.test(t || "")) return "number";
@@ -637,50 +900,88 @@ export function exprType(e, propTypes = null) {
  *  - Set Property with a value of the wrong type (when property types are known)
  *  - block count over Gimkit's cap (warning)
  */
-export function lintProgram(program, { propTypes = null } = {}) {
+/**
+ * `appended`: the statements are added to code a device already has, which shares its variables —
+ * so a variable read before it is set is a warning, not an error. `known`: variables that
+ * earlier code is known to set (no message for those). The result's `varsSet` lists every
+ * variable set by the end of the program (with the known ones).
+ *
+ * `propTypes`: the types are applied first (a Text property makes `+` a join), then checked.
+ * `countTypes`: property types used ONLY to count the blocks, for a caller that knows some
+ * types but must leave judging them to a later, complete check (a script while it is read).
+ * The result's `errorLines` / `warningLines` give, for each message, the line of the statement
+ * it is about — counted from the first line of the text the program was parsed from — or null.
+ */
+export function lintProgram(parsed, { propTypes = null, device = null, appended = false, known = null, countTypes = null } = {}) {
+  const program = propTypes ? retypeProgram(parsed, propTypes) : parsed;
   const errors = [];
   const warnings = [];
-  const assigned = new Set();
+  const errorLines = [];
+  const warningLines = [];
+  // The statement being checked: its line goes with every message about it.
+  let current = null;
+  const fail = (msg, statement = current) => {
+    errors.push(msg);
+    errorLines.push(statementLine(statement));
+  };
+  const warn = (msg, statement = current) => {
+    warnings.push(msg);
+    warningLines.push(statementLine(statement));
+  };
+  const assigned = new Set(known || []);
   const propsRead = new Set();
   const propsWritten = new Set();
   const channelsBroadcast = new Set();
   let setsText = false;
   let usesPlayer = false;
+  let dynamicBroadcast = false;
   const typeOf = (e) => exprType(e, propTypes);
 
   const checkExpr = (e, where) => {
     walkExpr(e, (node) => {
       const [k] = node;
       if (k === "var" && !assigned.has(node[1])) {
-        errors.push(`Variable "${node[1]}" is read before it is set in "${where}" — did you mean the property {${node[1]}}? (or declare it: var ${node[1]})`);
+        // A variable that IS set under another spelling: that one is meant, not a property.
+        const twin = [...assigned].find((name) => name.toLowerCase() === node[1].toLowerCase());
+        if (twin) (appended ? warn : fail)(`Variable "${node[1]}" is read in "${where}", but the variable that was set is spelled "${twin}" — write ${twin} here too (Gimkit treats names that differ only by capital letters as one variable, so keep one spelling)`);
+        else if (appended) warn(`Variable "${node[1]}" is read in "${where}" before this appended code sets it — fine if the code already on the device sets it; otherwise it is empty (did you mean the property {${node[1]}}?)`);
+        else fail(`Variable "${node[1]}" is read before it is set in "${where}" — did you mean the property {${node[1]}}? (or declare it: var ${node[1]})`);
         assigned.add(node[1]); // report once
       }
       if (k === "prop") propsRead.add(node[1]);
-      if (k === "player") usesPlayer = true;
-      if (ARITH.has(k) || k === "random" || ["round", "floor", "ceil", "abs", "sqrt"].includes(k)) {
+      if (k === "player" || k === "other") usesPlayer = true;
+      if (ARITH.has(k) || k === "random" || MATH_FUNCS.has(k)) {
         for (const side of node.slice(1)) {
           const t = typeOf(side);
-          if (t === "text") errors.push(`Text ${describeExpr(side)} used in arithmetic in "${where}" — use number(x) to convert`);
-          if (t === "bool") errors.push(`A true/false value is used in arithmetic in "${where}"`);
+          if (t === "text") fail(`Text ${describeExpr(side)} used in arithmetic in "${where}" — use number(x) to convert`);
+          if (t === "bool") fail(`A true/false value is used in arithmetic in "${where}"`);
         }
       }
       if (k === "cmp") {
         const a = typeOf(node[2]);
         const b = typeOf(node[3]);
-        if (a && b && a !== b) errors.push(`Comparing ${a} with ${b} in "${where}" — Gimkit compares values of the same type only`);
-        if (["<", ">", "<=", ">="].includes(node[1]) && (a === "text" || b === "text")) errors.push(`Ordering comparison on text in "${where}"`);
+        if (a && b && a !== b) fail(`Comparing ${a} with ${b} in "${where}" — Gimkit compares values of the same type only`);
+        if (["<", ">", "<=", ">="].includes(node[1]) && (a === "text" || b === "text")) fail(`Ordering comparison on text in "${where}"`);
       }
-      if ((k === "and" || k === "or") && [node[1], node[2]].some((s) => typeOf(s) && typeOf(s) !== "bool")) errors.push(`${k} needs true/false operands in "${where}" — compare first, e.g. A > 0 and B > 0`);
-      if (k === "not" && typeOf(node[1]) && typeOf(node[1]) !== "bool") errors.push(`not needs a true/false operand in "${where}"`);
-      if (k === "/" && Array.isArray(node[2]) && node[2][0] === "num" && node[2][1] === 0) errors.push(`Division by zero in "${where}"`);
-      if (k === "%" && Array.isArray(node[2]) && node[2][0] === "num" && node[2][1] === 0) errors.push(`Modulo by zero in "${where}"`);
-      if (k === "num" && Math.abs(node[1]) > Number.MAX_SAFE_INTEGER) warnings.push(`Number ${node[1]} is beyond Gimkit's exact integer range in "${where}"`);
+      if ((k === "and" || k === "or") && [node[1], node[2]].some((s) => typeOf(s) && typeOf(s) !== "bool")) fail(`${k} needs true/false operands in "${where}" — compare first, e.g. A > 0 and B > 0`);
+      if (k === "not" && typeOf(node[1]) && typeOf(node[1]) !== "bool") fail(`not needs a true/false operand in "${where}"`);
+      if (k === "/" && Array.isArray(node[2]) && node[2][0] === "num" && node[2][1] === 0) fail(`Division by zero in "${where}"`);
+      if (k === "%" && Array.isArray(node[2]) && node[2][0] === "num" && node[2][1] === 0) fail(`Modulo by zero in "${where}"`);
+      if (k === "num" && Math.abs(node[1]) > Number.MAX_SAFE_INTEGER) warn(`Number ${plainNumber(node[1])} is beyond Gimkit's exact integer range in "${where}"`);
     });
   };
   const visit = (list) => {
     for (const s of list || []) {
-      const where = formatProgram({ statements: [s] }).split("\n")[0];
+      current = s;
+      const where = describeStatement(s);
       if (s.op === "declare") assigned.add(s.name);
+      else if (s.op === "change") {
+        // "change X by" treats a variable that is not a number yet as 0, so X need not be set first.
+        checkExpr(s.expr, where);
+        const t = typeOf(s.expr);
+        if (t && t !== "number") fail(`"${where}" needs a number to change "${s.name}" by`);
+        assigned.add(s.name);
+      } else if (s.op === "feed") checkExpr(s.expr, where);
       else if (s.op === "setVar") {
         checkExpr(s.expr, where);
         assigned.add(s.name);
@@ -692,43 +993,62 @@ export function lintProgram(program, { propTypes = null } = {}) {
           const t = s.op === "setPropRound" ? "number" : typeOf(s.expr);
           if (declared && t) {
             const want = /number/i.test(declared) ? "number" : /text/i.test(declared) ? "text" : "bool";
-            if (want !== t) errors.push(`Property "${s.prop}" is ${declared} but "${where}" assigns a ${t} value`);
+            if (want !== t) fail(`Property "${s.prop}" is ${declared} but "${where}" assigns a ${t} value`);
           }
         }
         if (s.op === "setPropRound") {
           const t = typeOf(s.expr);
-          if (t && t !== "number") errors.push(`round() needs a number in "${where}"`);
+          if (t && t !== "number") fail(`round() needs a number in "${where}"`);
         }
       } else if (s.op === "setText") {
         checkExpr(s.expr, where);
         setsText = true;
-      } else if (s.op === "broadcast") channelsBroadcast.add(s.channel);
-      else if (s.op === "block") for (const a of s.args || []) checkExpr(a.expr, where);
+      } else if (s.op === "broadcast") {
+        if (s.expr) {
+          checkExpr(s.expr, where);
+          dynamicBroadcast = true;
+        } else channelsBroadcast.add(s.channel);
+      } else if (s.op === "block") for (const a of s.args || []) checkExpr(a.expr, where);
       else if (s.op === "if") {
         checkExpr(s.cond, where);
         const t = typeOf(s.cond);
-        if (t && t !== "bool") warnings.push(`if condition "${where}" is a ${t}, not a comparison — Gimkit treats it as "!= 0"`);
+        if (t && t !== "bool") warn(`if condition "${where}" is a ${t}, not a comparison — Gimkit treats it as "!= 0"`);
         visit(s.then);
         visit(s.else);
       }
     }
+    current = null;
   };
   visit(program.statements);
 
-  const n = estimateBlockCount(program);
+  // Compile offline: the piece count is exact (it is the number of blocks in the JSON),
+  // and the compiler reports what the AST checks above cannot see — blocks Gimkit will
+  // not run on this device, and values that do not fit an input.
+  const compiled = compileProgram(program, { device, propTypes, describe: describeStatement });
+  // Property types change the count (number({p}) is 2 blocks fewer for a Number property).
+  const n = !propTypes && countTypes ? compileProgram(retypeProgram(program, countTypes), { device, propTypes: countTypes }).pieces : compiled.pieces;
+  if (!errors.length) {
+    compiled.errors.forEach((e, i) => {
+      if (!/^Program needs \d+ blocks/.test(e)) fail(e, (compiled.errorStatements || [])[i] || null);
+    });
+  }
+  for (const w of compiled.warnings) warn(w, null);
   // Live Gimkit (2026-12-07): the editor shows "78/75 pieces placed" and, on close,
-  // silently discards the whole edit (the previous saved version stays). The estimate
-  // matched the live counter exactly in every program measured, so this is an error.
-  if (n > BLOCK_CAP) errors.push(`Program needs ~${n} blocks; Gimkit allows ${BLOCK_CAP} per block code and silently discards the whole edit above that — split it across triggers`);
+  // silently discards the whole edit (the previous saved version stays).
+  if (n > BLOCK_CAP) fail(`Program needs ${n} blocks; Gimkit allows ${BLOCK_CAP} per block code and silently discards the whole edit above that — split it across triggers`, null);
   return {
     errors,
     warnings,
+    errorLines,
+    warningLines,
+    dynamicBroadcast,
     propsRead: [...propsRead],
     propsWritten: [...propsWritten],
     channelsBroadcast: [...channelsBroadcast],
     setsText,
     usesPlayer,
     blockEstimate: n,
+    varsSet: [...assigned],
   };
 }
 
@@ -739,38 +1059,56 @@ function describeExpr(e) {
 }
 
 // ---------------------------------------------------------------- formatting
+/** Can this property name be written as {name}? (Not with a brace, "=" or ";" in it: those need quotes.) */
+const fitsBraces = (name) => PROP_REF_INNER.test(name) && name === name.trim();
+
 function fmtExpr(e) {
   if (!Array.isArray(e)) return String(e);
   const [k, a, b] = e;
-  if (k === "num") return String(a);
-  if (k === "prop") return `{${a}}`;
+  if (k === "num") return plainNumber(a);
+  if (k === "prop") return fitsBraces(String(a)) ? `{${a}}` : `prop(${JSON.stringify(String(a))})`;
   if (k === "var") return a;
   if (k === "text") return JSON.stringify(a);
   if (k === "bool") return a ? "true" : "false";
-  if (k === "player") return `player.${a}`;
-  if (["round", "floor", "ceil", "abs", "sqrt", "len"].includes(k)) return `${k}(${fmtExpr(a)})`;
+  if (k === "player" || k === "other") return `${k}.${a}`;
+  if (k === "otherprop") return `other.prop(${fmtExpr(a)})`;
+  if (k === "game") return { live: "islive()", assignment: "isassignment()", seconds: "gametime()" }[a];
+  if (k === "is") return `is${a}(${fmtExpr(b)})`;
+  if (k === "call") return `${a}(${e.slice(2).map(fmtExpr).join(", ")})`;
+  if (k === "substr") return `substr(${fmtExpr(a)}, ${fmtExpr(b)}, ${fmtExpr(e[3])})`;
+  if (["charat", "indexof", "lastindexof", "divisible"].includes(k)) return `${k}(${fmtExpr(a)}, ${fmtExpr(b)})`;
+  if (MATH_FUNCS.has(k) || ["len", "commas", "firstchar", "lastchar", "randomchar", "teamscore"].includes(k)) return `${k}(${fmtExpr(a)})`;
   if (k === "tostr") return `text(${fmtExpr(a)})`;
   if (k === "tonum") return `number(${fmtExpr(a)})`;
   if (k === "random") return `random(${fmtExpr(a)}, ${fmtExpr(b)})`;
-  if (k === "cmp") return `${fmtExpr(e[2])} ${a} ${fmtExpr(e[3])}`;
-  if (k === "not") return `not ${fmtExpr(a)}`;
+  if (k === "cmp") {
+    const side = (x) => (Array.isArray(x) && (x[0] === "cmp" || x[0] === "not") ? `(${fmtExpr(x)})` : fmtExpr(x));
+    return `${side(e[2])} ${a} ${side(e[3])}`;
+  }
+  if (k === "not") return `not ${Array.isArray(a) && a[0] === "cmp" ? `(${fmtExpr(a)})` : fmtExpr(a)}`;
   if (k === "and" || k === "or") return `(${fmtExpr(a)} ${k} ${fmtExpr(b)})`;
-  if (k === "join") return `(${fmtExpr(a)} + ${fmtExpr(b)})`;
-  return `(${fmtExpr(a)} ${k} ${fmtExpr(b)})`;
+  // Inside a join or a sum, a comparison or a "not" keeps parentheses of its own:
+  // "Big? " + (A > 5) must not be read back as ("Big? " + A) > 5.
+  const part = (x) => (Array.isArray(x) && (x[0] === "cmp" || x[0] === "not") ? `(${fmtExpr(x)})` : fmtExpr(x));
+  if (k === "join") return `(${part(a)} + ${part(b)})`;
+  // "^" binds tighter than a minus sign: (-2) ^ 2 is 4, but -2 ^ 2 is -(2 ^ 2).
+  if (k === "^" && Array.isArray(a) && a[0] === "num" && a[1] < 0) return `((${fmtExpr(a)}) ^ ${part(b)})`;
+  return `(${part(a)} ${k} ${part(b)})`;
 }
 
 /** Pretty-print an AST back to text (used by dry-run / docs). */
 export function formatProgram(program, indent = "") {
-  const propName = (n) => (/^[A-Za-z0-9_]+$/.test(n) ? n : `{${n}}`);
+  const propName = (n) => (/^[A-Za-z0-9_]+$/.test(n) ? n : fitsBraces(String(n)) ? `{${n}}` : JSON.stringify(String(n)));
   const lines = [];
   for (const s of program.statements) {
     if (s.op === "declare") lines.push(`${indent}var ${s.name}`);
     else if (s.op === "setVar") lines.push(`${indent}set ${s.name} = ${fmtExpr(s.expr)}`);
-    else if (s.op === "setProp") lines.push(`${indent}property ${propName(s.prop)} = ${fmtExpr(s.expr)}`);
-    else if (s.op === "setPropRound") lines.push(`${indent}property ${propName(s.prop)} = round(${fmtExpr(s.expr)})`);
+    else if (s.op === "setProp") lines.push(`${indent}${s.other ? "other " : ""}property ${propName(s.prop)} = ${fmtExpr(s.expr)}`);
+    else if (s.op === "setPropRound") lines.push(`${indent}${s.other ? "other " : ""}property ${propName(s.prop)} = round(${fmtExpr(s.expr)})`);
     else if (s.op === "setText") lines.push(`${indent}text = ${fmtExpr(s.expr)}`);
-    else if (s.op === "reluClamp") lines.push(`${indent}relu ${s.name}`);
-    else if (s.op === "broadcast") lines.push(`${indent}broadcast "${s.channel}"`);
+    else if (s.op === "change") lines.push(`${indent}${s.name} += ${fmtExpr(s.expr)}`);
+    else if (s.op === "feed") lines.push(`${indent}${{ everyone: "feed", player: "feed_player", host: "feed_host" }[s.target] || "feed"}(${fmtExpr(s.expr)})`);
+    else if (s.op === "broadcast") lines.push(`${indent}${s.other ? "other " : ""}broadcast ${s.expr ? `(${fmtExpr(s.expr)})` : `"${s.channel}"`}`);
     else if (s.op === "block") lines.push(`${indent}block ${JSON.stringify(s.name)}${(s.args || []).map((a) => ` ${a.key ? `${a.key} = ` : ""}${fmtExpr(a.expr)}`).join(",")}`);
     else if (s.op === "if") {
       lines.push(`${indent}if ${fmtExpr(s.cond)} {`);
@@ -785,435 +1123,17 @@ export function formatProgram(program, indent = "") {
   return lines.filter((l) => l !== "").join("\n");
 }
 
-/** Count Blockly pieces the program will create (Gimkit caps 75 per block code). */
-export function estimateBlockCount(program) {
-  const countE = (e) => {
-    if (!Array.isArray(e)) return 0;
-    const [k] = e;
-    // Live Gimkit: Get Property takes its name in a Text block → 2 pieces.
-    if (k === "prop") return 2;
-    if (LEAF.has(k)) return 1;
-    if (k === "cmp") return 1 + countE(e[2]) + countE(e[3]);
-    // Live Gimkit: % is a - b * floor(a / b) (4 blocks + a and b twice); not x is x = false.
-    if (k === "%") return 4 + 2 * (countE(e[1]) + countE(e[2]));
-    if (k === "not") return 2 + countE(e[1]);
-    return 1 + e.slice(1).reduce((n, c) => n + countE(c), 0);
-  };
-  let n = 0;
-  for (const s of program.statements) {
-    // Set Property / Broadcast also take the property / channel name as a Text block (+1).
-    if (s.op === "setVar" || s.op === "setText") n += 1 + countE(s.expr);
-    else if (s.op === "setProp") n += 2 + countE(s.expr);
-    else if (s.op === "setPropRound") n += 3 + countE(s.expr);
-    else if (s.op === "reluClamp") n += 5;
-    else if (s.op === "broadcast") n += 2;
-    else if (s.op === "block") n += 1 + (s.args || []).reduce((m, a) => m + countE(a.expr), 0);
-    else if (s.op === "if") {
-      n += 1 + countE(s.cond) + estimateBlockCount({ statements: s.then || [] });
-      if (s.else) n += estimateBlockCount({ statements: s.else });
-    }
-  }
-  return n;
-}
-
-// ---------------------------------------------------------------- in-page builder
 /**
- * Runs inside the Gimkit page. Discovers block types from the live Blockly
- * registry (names vary), builds the AST, chains statements, attaches under
- * the event hat block, and reports back. Every construct whose block type is
- * not found is listed in `unsupported` so the caller fails loudly instead of
- * building a wrong program.
- *
- * opts.clear (default true): remove every existing statement (including the
- * chain hanging under the hat) so re-running a script is idempotent.
+ * Number of Blockly pieces the program compiles to (Gimkit caps 75 per block code).
+ * Exact: it counts the blocks in the JSON the compiler produces. With `propTypes` the count
+ * is the one for those property types (number({p}) needs fewer blocks for a Number property).
  */
-export const IN_PAGE_BUILDER = `
-${BLOCKLY_SHIM}
-function gkcBuild(program, opts) {
-  opts = Object.assign({ clear: true }, opts || {});
-  const B = gkcBlockly();
-  if (!B) return { ok: false, reason: "no-blockly" };
-  const ws = B.getMainWorkspace && B.getMainWorkspace();
-  if (!ws) return { ok: false, reason: "no-workspace" };
-
-  const registry = Object.keys(B.Blocks || {});
-  const findType = (candidates, re) => {
-    for (const c of candidates) if (B.Blocks[c]) return c;
-    const hit = registry.find((t) => re.test(t));
-    return hit || null;
-  };
-
-  const T = {
-    setProp: findType(["gamHud_setProperty","set_property","properties_set","setProperty"], /set.*propert/i),
-    getProp: findType(["gamHud_getProperty","get_property","properties_get","getProperty"], /get.*propert/i),
-    setVar:  findType(["variables_set"], /variables?_set|set.*variable/i),
-    getVar:  findType(["variables_get"], /variables?_get|get.*variable/i),
-    num:     findType(["math_number"], /math_number|^number$/i),
-    text:    findType(["text"], /^text$|text_literal/i),
-    bool:    findType(["logic_boolean"], /logic_boolean/i),
-    arith:   findType(["math_arithmetic"], /math_arithmetic|arithmetic/i),
-    modulo:  findType(["math_modulo"], /math_modulo|modulo|remainder/i),
-    compare: findType(["logic_compare"], /logic_compare|compare/i),
-    logicOp: findType(["logic_operation"], /logic_operation/i),
-    negate:  findType(["logic_negate"], /logic_negate/i),
-    ifb:     findType(["controls_if"], /controls_if|^if/i),
-    round:   findType(["math_round"], /math_round/i),
-    single:  findType(["math_single"], /math_single/i),
-    random:  findType(["math_random_int"], /random_int|random.*int/i),
-    join:    findType(["text_join"], /text_join|create.*text/i),
-    length:  findType(["text_length"], /text_length/i),
-    tostr:   findType(["convert_number_to_text","number_to_text","gamHud_numberToText"], /number.*to.*text|to_?text|numtotext/i),
-    tonum:   findType(["convert_text_to_number","text_to_number","gamHud_textToNumber"], /text.*to.*number|to_?number|texttonum/i),
-    // Live Gimkit Text device: "Set Text ?" is set_billboard_text (input "set_text").
-    // A loose /set_?text/ matched set_text_color ("Set Text Color To #f00") — keep it exact.
-    setText: findType(["set_billboard_text","set_text","gamHud_setText","text_set"], /^set_?text$|billboard_text|^text_?set$/i),
-    playerName: findType(["current_character_name","triggering_player_name","gamHud_triggeringPlayerName"], /triggering.*player.*name|player.*name|character_name/i),
-    playerTeam: findType(["current_character_team_number","triggering_player_team_number","gamHud_triggeringPlayerTeam"], /triggering.*player.*team|player.*team|character_team/i),
-    playerScore: findType(["triggering_player_score","gamHud_triggeringPlayerScore"], /triggering.*player.*score|player.*score/i),
-    broadcast: findType(["message_broadcaster","broadcast_message_on_channel","gamHud_broadcast","broadcastOnChannel"], /broadcast.*channel|channel.*broadcast|broadcast/i),
-  };
-
-  const missing = ["setProp","getProp","setVar","getVar","num","arith","ifb","compare"].filter((k) => !T[k]);
-  if (missing.length) return { ok: false, reason: "missing-types:" + missing.join(","), types: T, registrySample: registry.slice(0, 80) };
-
-  const unsupported = [];
-  // A hat is structural: next connection, no previous, no output. (Text matching on
-  // "channel"/"trigger" wrongly made Broadcast Message On Channel and Triggering
-  // Player's Score look like hats.) Live Gimkit block codes have NO hat block: the
-  // event is chosen when the block code is created and the workspace holds just the
-  // statement chain.
-  const isHatBlock = (t) => !!t.nextConnection && !t.previousConnection && !t.outputConnection;
-
-  const tops0 = ws.getTopBlocks ? ws.getTopBlocks(true) : [];
-  let hat = tops0.find(isHatBlock) || null;
-  // Append on a hat-less (live Gimkit) block code: continue the existing statement chain.
-  const oldRoot = !hat && !opts.clear ? tops0.find((t) => t.previousConnection && !t.outputConnection) || null : null;
-
-  if (opts.clear) {
-    if (hat && hat.nextConnection && hat.nextConnection.targetBlock()) {
-      try { hat.nextConnection.targetBlock().dispose(false); } catch (e) {}
-    }
-    for (const t of tops0) {
-      if (t === hat || isHatBlock(t)) continue;
-      try { t.dispose(false); } catch (e) {}
-    }
-  }
-
-  // ---- visible-name index for generic \`block "..."\` statements (built lazily, cached on window)
-  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\\s+/g, " ").trim();
-  const blockIndex = () => {
-    if (window.__gkcBlockIndex && window.__gkcBlockIndex.size === registry.length) return window.__gkcBlockIndex;
-    const idx = new Map();
-    for (const type of registry) {
-      if (/^procedures_|^variables_|^math_number$|^text$/.test(type)) continue;
-      try {
-        const b = ws.newBlock(type);
-        const label = norm((b.toString ? b.toString() : "") + " " + (typeof b.tooltip === "string" ? b.tooltip : ""));
-        idx.set(type, label);
-        b.dispose(false);
-      } catch (e) {}
-    }
-    window.__gkcBlockIndex = idx;
-    return idx;
-  };
-  const findByVisibleName = (name) => {
-    const want = norm(name);
-    const idx = blockIndex();
-    let best = null;
-    let bestScore = 0;
-    for (const [type, label] of idx) {
-      let score = 0;
-      if (label === want) score = 100;
-      else if (label.startsWith(want)) score = 60 + want.length / Math.max(label.length, 1) * 30;
-      else if (label.includes(want)) score = 40 + want.length / Math.max(label.length, 1) * 30;
-      else if (norm(type).includes(want.replace(/ /g, "_")) || norm(type).includes(want)) score = 30;
-      if (score > bestScore) { bestScore = score; best = type; }
-    }
-    return bestScore >= 30 ? best : null;
-  };
-
-  const setFieldMulti = (block, names, value) => {
-    for (const n of names) {
-      try { if (block.getField && block.getField(n)) { block.setFieldValue(value, n); return true; } } catch (e) {}
-    }
-    for (const n of names) { try { block.setFieldValue(value, n); return true; } catch (e) {} }
-    return false;
-  };
-  const newBlock = (type) => { const b = ws.newBlock(type); if (b.initSvg) b.initSvg(); if (b.render) b.render(); return b; };
-  const connectValue = (parent, inputNames, child) => {
-    if (!child) return false;
-    for (const n of inputNames) {
-      const inp = parent.getInput && parent.getInput(n);
-      if (inp && inp.connection && child.outputConnection) { try { inp.connection.connect(child.outputConnection); return true; } catch (e) {} }
-    }
-    if (parent.inputList) {
-      for (const inp of parent.inputList) {
-        if (inp.connection && inp.connection.type === B.INPUT_VALUE && !inp.connection.targetConnection && child.outputConnection) {
-          try { inp.connection.connect(child.outputConnection); return true; } catch (e) {}
-        }
-      }
-    }
-    return false;
-  };
-  const connectStatement = (parent, inputNames, child) => {
-    if (!child) return false;
-    for (const n of inputNames) {
-      const inp = parent.getInput && parent.getInput(n);
-      if (inp && inp.connection && child.previousConnection) { try { inp.connection.connect(child.previousConnection); return true; } catch (e) {} }
-    }
-    return false;
-  };
-  const varId = (name) => {
-    let v = ws.getVariable ? ws.getVariable(name) : null;
-    if (!v && ws.createVariable) v = ws.createVariable(name);
-    return v ? (v.getId ? v.getId() : v.id_) : name;
-  };
-  // Gimkit's Set/Get Property and Broadcast take the property / channel name in a
-  // String VALUE input ("set_property", "get_property", "broadcast_message_on_channel"),
-  // not a field. Try fields (older/mock editors), then the named inputs, then the first
-  // free value input, plugging in a Text block.
-  const setNameSlot = (block, fieldNames, inputNames, value) => {
-    for (const n of fieldNames) {
-      try { if (block.getField && block.getField(n)) { block.setFieldValue(value, n); return true; } } catch (e) {}
-    }
-    if (!T.text) return false;
-    const t = newBlock(T.text);
-    setFieldMulti(t, ["TEXT","text","value"], String(value));
-    if (connectValue(block, inputNames, t)) return true;
-    try { t.dispose(false); } catch (e) {}
-    return false;
-  };
-  const need = (key, label) => { if (!T[key]) { unsupported.push(label); return false; } return true; };
-
-  const mkNum = (n) => { const b = newBlock(T.num); setFieldMulti(b, ["NUM","num","number"], String(n)); return b; };
-  const mkText = (s) => { if (!need("text", 'text "' + s + '"')) return mkNum(0); const b = newBlock(T.text); setFieldMulti(b, ["TEXT","text","value"], String(s)); return b; };
-  const mkBool = (v) => { if (!need("bool", "true/false")) return mkNum(v ? 1 : 0); const b = newBlock(T.bool); setFieldMulti(b, ["BOOL","bool"], v ? "TRUE" : "FALSE"); return b; };
-  const mkGetProp = (p) => { const b = newBlock(T.getProp); if (!setNameSlot(b, ["PROPERTY","property","FIELD","var","VAR","value"], ["get_property","PROPERTY","property","NAME"], p)) unsupported.push("Get Property name slot"); return b; };
-  const mkGetVar = (n) => { const b = newBlock(T.getVar); setFieldMulti(b, ["VAR","var","VARIABLE"], varId(n)); return b; };
-  const mkArith = (op, a, b2) => { const b = newBlock(T.arith); setFieldMulti(b, ["OP","op"], op); connectValue(b, ["A","a"], a); connectValue(b, ["B","b"], b2); return b; };
-  const cmpMap = { "<":"LT", ">":"GT", "<=":"LTE", ">=":"GTE", "==":"EQ", "!=":"NEQ" };
-  const opMap = { "+":"ADD","-":"MINUS","*":"MULTIPLY","/":"DIVIDE" };
-  const singleOps = { abs: "ABS", sqrt: "ROOT" };
-  const roundOps = { round: "ROUND", floor: "ROUNDDOWN", ceil: "ROUNDUP" };
-
-  const buildExpr = (e) => {
-    if (!Array.isArray(e)) return null;
-    const k = e[0];
-    if (k === "num") return mkNum(e[1]);
-    if (k === "text") return mkText(e[1]);
-    if (k === "bool") return mkBool(e[1]);
-    if (k === "prop") return mkGetProp(e[1]);
-    if (k === "var") return mkGetVar(e[1]);
-    if (opMap[k]) return mkArith(opMap[k], buildExpr(e[1]), buildExpr(e[2]));
-    if (k === "%") {
-      if (T.modulo) { const b = newBlock(T.modulo); connectValue(b, ["DIVIDEND","dividend"], buildExpr(e[1])); connectValue(b, ["DIVISOR","divisor"], buildExpr(e[2])); return b; }
-      // Live Gimkit hides "remainder of" (math_modulo) and never runs a block code that
-      // contains it. a % b = a - b * floor(a / b) (sign of the divisor, like the simulator),
-      // built from toolbox blocks only; a and b are built twice.
-      if (!need("round", "% (needs Round down)")) return buildExpr(e[1]);
-      return buildExpr(["-", e[1], ["*", e[2], ["floor", ["/", e[1], e[2]]]]]);
-    }
-    if (k === "cmp") { const b = newBlock(T.compare); setFieldMulti(b, ["OP","op"], cmpMap[e[1]] || "EQ"); connectValue(b, ["A","a"], buildExpr(e[2])); connectValue(b, ["B","b"], buildExpr(e[3])); return b; }
-    if (k === "and" || k === "or") { if (!need("logicOp", k)) return buildExpr(e[1]); const b = newBlock(T.logicOp); setFieldMulti(b, ["OP","op"], k.toUpperCase()); connectValue(b, ["A","a"], buildExpr(e[1])); connectValue(b, ["B","b"], buildExpr(e[2])); return b; }
-    if (k === "not") {
-      if (T.negate) { const b = newBlock(T.negate); connectValue(b, ["BOOL","bool"], buildExpr(e[1])); return b; }
-      // logic_negate is hidden in live Gimkit too: not x  →  x = false.
-      if (!need("bool", "not (needs true/false)")) return buildExpr(e[1]);
-      return buildExpr(["cmp", "==", e[1], ["bool", false]]);
-    }
-    if (roundOps[k]) { if (!need("round", k + "()")) return buildExpr(e[1]); const b = newBlock(T.round); setFieldMulti(b, ["OP","op"], roundOps[k]); connectValue(b, ["NUM","num","value","VALUE"], buildExpr(e[1])); return b; }
-    if (singleOps[k]) { if (!need("single", k + "()")) return buildExpr(e[1]); const b = newBlock(T.single); setFieldMulti(b, ["OP","op"], singleOps[k]); connectValue(b, ["NUM","num"], buildExpr(e[1])); return b; }
-    if (k === "random") { if (!need("random", "random()")) return buildExpr(e[1]); const b = newBlock(T.random); connectValue(b, ["FROM","from"], buildExpr(e[1])); connectValue(b, ["TO","to"], buildExpr(e[2])); return b; }
-    if (k === "join") {
-      if (!need("join", "text join (+)")) return buildExpr(e[1]);
-      const b = newBlock(T.join);
-      // "create text with" is a mutator block: make sure it has exactly two inputs.
-      try {
-        if (!(b.getInput && b.getInput("ADD1"))) {
-          if (b.loadExtraState) b.loadExtraState({ itemCount: 2 });
-          else if (b.itemCount_ !== undefined) { b.itemCount_ = 2; if (b.updateShape_) b.updateShape_(); }
-        }
-      } catch (err) {}
-      connectValue(b, ["ADD0","add0"], buildExpr(e[1]));
-      connectValue(b, ["ADD1","add1"], buildExpr(e[2]));
-      return b;
-    }
-    if (k === "len") { if (!need("length", "len()")) return buildExpr(e[1]); const b = newBlock(T.length); connectValue(b, ["VALUE","value","TEXT"], buildExpr(e[1])); return b; }
-    if (k === "tostr") { if (!need("tostr", "text() conversion")) return buildExpr(e[1]); const b = newBlock(T.tostr); connectValue(b, ["NUM","VALUE","value","number","INPUT"], buildExpr(e[1])); return b; }
-    if (k === "tonum") { if (!need("tonum", "number() conversion")) return buildExpr(e[1]); const b = newBlock(T.tonum); connectValue(b, ["TEXT","VALUE","value","text","INPUT"], buildExpr(e[1])); return b; }
-    if (k === "player") { const key = { name: "playerName", team: "playerTeam", score: "playerScore" }[e[1]]; if (!need(key, "player." + e[1])) return mkNum(0); return newBlock(T[key]); }
-    unsupported.push("expression " + k);
-    return null;
-  };
-
-  const addElse = (ifBlock) => {
-    try { if (ifBlock.loadExtraState) { ifBlock.loadExtraState({ hasElse: true, elseIfCount: 0 }); return true; } } catch (e) {}
-    try { if (ifBlock.elseCount_ !== undefined) { ifBlock.elseCount_ = 1; if (ifBlock.updateShape_) ifBlock.updateShape_(); return true; } } catch (e) {}
-    try {
-      if (ifBlock.domToMutation && B.utils && B.utils.xml) {
-        const m = B.utils.xml.createElement("mutation"); m.setAttribute("else", "1"); ifBlock.domToMutation(m); return true;
-      }
-    } catch (e) {}
-    return false;
-  };
-
-  const isLiteral = (e) => Array.isArray(e) && (e[0] === "num" || e[0] === "text" || e[0] === "bool");
-  const literalValue = (e) => (e[0] === "bool" ? (e[1] ? "TRUE" : "FALSE") : String(e[1]));
-  const buildGeneric = (s) => {
-    const type = findByVisibleName(s.name);
-    if (!type) { unsupported.push('block "' + s.name + '" (no block with that name)'); return null; }
-    const b = newBlock(type);
-    const fieldNames = [];
-    for (const inp of b.inputList || []) for (const f of inp.fieldRow || []) if (f.name && f.EDITABLE !== false) fieldNames.push(f.name);
-    const valueInputs = (b.inputList || []).filter((i) => i.connection && i.connection.type === B.INPUT_VALUE);
-    let vi = 0;
-    for (const a of s.args || []) {
-      if (a.key) {
-        const fn = fieldNames.find((n) => n.toLowerCase() === a.key.toLowerCase());
-        const inp = (b.inputList || []).find((i) => i.name && i.name.toLowerCase() === a.key.toLowerCase());
-        if (fn && isLiteral(a.expr)) { try { b.setFieldValue(literalValue(a.expr), fn); continue; } catch (e) {} }
-        if (inp && inp.connection) { connectValue(b, [inp.name], buildExpr(a.expr)); continue; }
-        unsupported.push('block "' + s.name + '": no field or input named ' + a.key);
-        continue;
-      }
-      if (vi < valueInputs.length) { connectValue(b, [valueInputs[vi].name], buildExpr(a.expr)); vi += 1; continue; }
-      const freeField = fieldNames.find((n) => { try { const v = b.getFieldValue(n); return v === "" || v == null; } catch (e) { return false; } }) || fieldNames[0];
-      if (freeField && isLiteral(a.expr)) { try { b.setFieldValue(literalValue(a.expr), freeField); continue; } catch (e) {} }
-      unsupported.push('block "' + s.name + '": too many arguments');
-    }
-    if (!b.previousConnection) { unsupported.push('block "' + s.name + '" is a value block, not a statement'); try { b.dispose(false); } catch (e) {} return null; }
-    return b;
-  };
-
-  const buildStatements = (list) => {
-    const out = [];
-    for (const s of list || []) {
-      let b = null;
-      if (s.op === "declare") { varId(s.name); continue; }
-      else if (s.op === "setVar") { b = newBlock(T.setVar); setFieldMulti(b, ["VAR","var","VARIABLE"], varId(s.name)); connectValue(b, ["VALUE","value"], buildExpr(s.expr)); }
-      else if (s.op === "setProp" || s.op === "setPropRound") {
-        b = newBlock(T.setProp);
-        // name first, so the "first free value input" fallback can only pick the name slot
-        if (!setNameSlot(b, ["PROPERTY","property","FIELD"], ["set_property","PROPERTY","property","NAME"], s.prop)) unsupported.push("Set Property name slot");
-        const v = buildExpr(s.op === "setPropRound" ? ["round", s.expr] : s.expr);
-        if (!connectValue(b, ["value","VALUE","NUM"], v)) unsupported.push("Set Property value slot");
-      }
-      else if (s.op === "setText") {
-        if (need("setText", "text = ... (Set Text)")) {
-          b = newBlock(T.setText);
-          // Set Text wants a text value: numbers/expressions are wrapped in a join with "" (Blockly type check).
-          const textLike = (e) => Array.isArray(e) && (e[0] === "text" || e[0] === "join" || e[0] === "tostr" || (e[0] === "player" && e[1] === "name"));
-          const valueExpr = textLike(s.expr) || !T.join ? s.expr : ["join", s.expr, ["text", ""]];
-          if (!connectValue(b, ["set_text","TEXT","text","VALUE","value"], buildExpr(valueExpr))) unsupported.push("Set Text value slot");
-        }
-      }
-      else if (s.op === "reluClamp") { b = buildStatements([{ op: "if", cond: ["cmp","<",["var",s.name],["num",0]], then: [{ op:"setVar", name:s.name, expr:["num",0] }] }])[0]; }
-      else if (s.op === "broadcast") {
-        if (need("broadcast", 'broadcast "' + s.channel + '"')) { b = newBlock(T.broadcast); if (!setNameSlot(b, ["CHANNEL","channel"], ["broadcast_message_on_channel","CHANNEL","channel","TEXT","text"], s.channel)) unsupported.push("Broadcast channel slot"); }
-      }
-      else if (s.op === "block") { b = buildGeneric(s); }
-      else if (s.op === "if") {
-        b = newBlock(T.ifb);
-        connectValue(b, ["IF0","if0","IF"], buildExpr(s.cond));
-        const thenList = buildStatements(s.then);
-        if (thenList[0]) connectStatement(b, ["DO0","do0","DO"], thenList[0]);
-        if (s.else && s.else.length) {
-          if (!addElse(b)) unsupported.push("else branch");
-          const elseList = buildStatements(s.else);
-          if (elseList[0] && !connectStatement(b, ["ELSE","else"], elseList[0])) unsupported.push("else branch (no ELSE input)");
-        }
-      }
-      else unsupported.push("statement " + s.op);
-      if (b) out.push(b);
-    }
-    for (let i = 0; i + 1 < out.length; i += 1) {
-      if (out[i].nextConnection && out[i+1].previousConnection) { try { out[i].nextConnection.connect(out[i+1].previousConnection); } catch (e) {} }
-    }
-    return out;
-  };
-
-  const statements = buildStatements(program.statements);
-
-  if (!hat) {
-    const tops = ws.getTopBlocks ? ws.getTopBlocks(true) : [];
-    hat = tops.find((t) => !statements.includes(t) && isHatBlock(t)) || null;
-  }
-  let attachedHat = false;
-  if (hat && statements[0] && hat.nextConnection && statements[0].previousConnection) {
-    let tail = hat;
-    let guard = 0;
-    while (tail.nextConnection && tail.nextConnection.targetBlock() && !statements.includes(tail.nextConnection.targetBlock()) && guard++ < 200) {
-      const nxt = tail.nextConnection.targetBlock();
-      if (nxt.disposed || (nxt.isDisposed && nxt.isDisposed())) { try { tail.nextConnection.disconnect(); } catch (e) {} break; }
-      tail = nxt;
-    }
-    try {
-      if (tail.nextConnection.targetConnection && !tail.nextConnection.targetBlock()) tail.nextConnection.disconnect();
-      tail.nextConnection.connect(statements[0].previousConnection);
-    } catch (e) {}
-    let cur = hat.nextConnection.targetBlock();
-    guard = 0;
-    while (cur && guard++ < 400) { if (cur === statements[0]) { attachedHat = true; break; } cur = cur.nextConnection && cur.nextConnection.targetBlock(); }
-  }
-  // No hat anywhere (live Gimkit): the block code IS the top-level chain. Count it as
-  // attached when statements[0] is a top block and every statement hangs off it.
-  let noHat = false;
-  if (!hat && statements[0]) {
-    noHat = true;
-    if (oldRoot && oldRoot !== statements[0]) {
-      let tail = oldRoot;
-      let g = 0;
-      while (tail.nextConnection && tail.nextConnection.targetBlock() && g++ < 400) tail = tail.nextConnection.targetBlock();
-      try { if (tail.nextConnection && statements[0].previousConnection) tail.nextConnection.connect(statements[0].previousConnection); } catch (e) {}
-    }
-    const root = oldRoot || statements[0];
-    let cur = root;
-    const reached = new Set();
-    let guard = 0;
-    while (cur && guard++ < 400) { reached.add(cur); cur = cur.nextConnection && cur.nextConnection.targetBlock(); }
-    const isTop = !root.getParent || !root.getParent();
-    attachedHat = isTop && statements.every((st) => reached.has(st));
-  }
-  // Any NEW top-level block other than the program's own chain is dead code: an
-  // expression that could not be plugged in (wrong input name / type check), etc.
-  const rootTop = hat || oldRoot || statements[0] || null;
-  const floating = (ws.getTopBlocks ? ws.getTopBlocks(false) : []).filter((t) => t !== rootTop && !tops0.includes(t) && !statements.includes(t));
-  if (floating.length) unsupported.push("floating blocks (not connected): " + floating.map((t) => t.type).join(","));
-  if (ws.render) ws.render();
-  // Same as the workspace's right-click "Clean Up Blocks" + centre: the hat and its chain
-  // end up in a tidy column, in view, instead of wherever the editor spawned the hat.
-  try { if (ws.cleanUp) ws.cleanUp(); } catch (e) {}
-  try { if (ws.scrollCenter) ws.scrollCenter(); } catch (e) {}
-  const all = ws.getAllBlocks ? ws.getAllBlocks(false) : [];
-  const expected = (program.statements || []).filter((s) => s.op !== "declare").length;
-  return {
-    ok: statements.length > 0 && statements.length === expected && unsupported.length === 0,
-    built: statements.length,
-    expected,
-    blockCount: all.length,
-    overCap: all.length > ${BLOCK_CAP},
-    types: T,
-    attachedHat,
-    noHat,
-    hatType: hat ? hat.type : null,
-    pieces: all.length,
-    unsupported,
-    registrySample: unsupported.length ? registry.slice(0, 120) : undefined,
-    reason: unsupported.length ? "unsupported:" + unsupported.join("|") : statements.length === 0 ? "nothing-built" : statements.length !== expected ? "partial-build" : null,
-  };
+export function estimateBlockCount(program, propTypes = null) {
+  return compileProgram(propTypes ? retypeProgram(program, propTypes) : program, { propTypes }).pieces;
 }
-`;
 
-/** Build a (parsed or text) program in the currently open Blockly workspace. */
-export async function buildProgramInWorkspace(page, program, { clear = true } = {}) {
-  const prog = parseProgram(program);
-  return page.evaluate(
-    ({ src, prog: p, opts }) => {
-      // eslint-disable-next-line no-eval
-      eval(src);
-      // eslint-disable-next-line no-undef
-      return gkcBuild(p, opts);
-    },
-    { src: IN_PAGE_BUILDER, prog, opts: { clear } },
-  );
+/** Compile a (parsed or text) program for a device → { json, workspace, pieces, errors, warnings }. */
+export function compileBlocks(program, { device = null, propTypes = null } = {}) {
+  const prog = parseProgram(program, { lint: false });
+  return compileProgram(propTypes ? retypeProgram(prog, propTypes) : prog, { device, propTypes, describe: describeStatement });
 }

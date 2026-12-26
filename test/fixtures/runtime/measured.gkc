@@ -1,0 +1,145 @@
+# Measured in a live Gimkit Creative test game on 2026-12-24 (see docs/PROTOCOL.md).
+# A Lifecycle device transmits "x-go" when the game starts; every experiment hangs off
+# that. Three seconds later the SHOW trigger transmits "x-show" and the Text devices
+# R1..R4 write out what the properties hold. measured.expected.json is what the real
+# game showed; the offline simulator has to show the same.
+
+# Runtime experiment 1: how Gimkit orders broadcasts, trigger code vs transmit, property-change
+# broadcasts, wires, max triggers, variable lifetime. Everything starts from one Lifecycle.
+layout origin 120,420 gap 90,70
+
+place lifecycle "x-life" at r0c0 { When event occurs, transmit on = x-go }
+
+property xlog = "" at r0c1          # A: broadcast order
+property ylog = "" at r0c2          # B: trigger code vs its own transmit
+property zlog = "" at r0c3          # C: property-change broadcast
+property zp = 0 at r0c4
+property wlog = "" at r0c5          # D: wires
+property mcount = 0 at r0c6         # E: max triggers
+property vcount = 0 at r0c7         # J: variables between runs
+property clog = "no" at r0c8        # I: channel case
+
+options "zp" { When property value changes, transmit on = x-pc }
+
+place trigger "XA" at r1c0 { Trigger By Player Collision = No }
+place trigger "XB" at r1c1 { Trigger By Player Collision = No }
+place trigger "YA" at r1c2 { Trigger By Player Collision = No; When triggered, transmit on = x-y2 }
+place trigger "YB" at r1c3 { Trigger By Player Collision = No }
+place trigger "ZA" at r1c4 { Trigger By Player Collision = No }
+place trigger "ZC" at r1c5 { Trigger By Player Collision = No }
+place trigger "WA" at r1c6 { Trigger By Player Collision = No }
+place trigger "WB" at r1c7 { Trigger By Player Collision = No }
+place trigger "MA" at r1c8 { Trigger By Player Collision = No; Max Triggers = 2 }
+place trigger "VA" at r2c0 { Trigger By Player Collision = No }
+place trigger "CB" at r2c1 { Trigger By Player Collision = No }
+place trigger "SHOW" at r2c2 { Trigger By Player Collision = No; Trigger Delay = 3; When triggered, transmit on = x-show }
+place text "WT" at r2c3
+place text "R1" at r2c4
+place text "R2" at r2c5
+
+trigger "XA" receives x-go
+trigger "XB" receives x-2
+trigger "YA" receives x-go
+trigger "YB" receives x-y2
+trigger "ZA" receives x-go
+trigger "ZC" receives x-pc
+trigger "WA" receives x-go
+trigger "MA" receives x-m
+trigger "VA" receives x-v
+trigger "CB" receives x-Case
+trigger "SHOW" receives x-go
+
+blocks "XA" {
+  property xlog = {xlog} + "a"
+  broadcast x-2
+  property xlog = {xlog} + "c"
+  broadcast x-m
+  broadcast x-m
+  broadcast x-m
+  broadcast x-v
+  broadcast x-v
+  broadcast x-case
+}
+blocks "XB" { property xlog = {xlog} + "b" }
+blocks "YA" { property ylog = {ylog} + "code" }
+blocks "YB" { property ylog = {ylog} + "chan" }
+blocks "ZA" {
+  property zp = 5
+  property zp = 5
+  property zlog = {zlog} + "s"
+}
+blocks "ZC" { property zlog = {zlog} + "p" }
+blocks "WB" { property wlog = {wlog} + "trig" }
+blocks "MA" { property mcount = {mcount} + 1 }
+blocks "VA" {
+  C += 1
+  property vcount = C
+}
+blocks "CB" { property clog = "fired" }
+
+wire "WA" -> "WB"
+wire "WA" -> "WT" "Run wire pulse block"
+blocks "WT" when "On wire pulse" { text = "pulse" }
+
+blocks "R1" on x-show { text = "A=" + {xlog} + " B=" + {ylog} + " C=" + {zlog} + " D=" + {wlog} }
+blocks "R2" on x-show { text = "E=" + {mcount} + " J=" + {vcount} + " I=" + {clog} }
+
+# Runtime experiment 2 (adds to experiment 1's devices): decimal defaults, writing a
+# property nobody declares, a trigger that starts inactive.
+layout origin 120,420 gap 90,70
+
+property fdef = 2 at r3c0
+property nlog = "" at r3c1
+property klog = "" at r3c2
+property tdef = "hello there" at r3c3
+
+trigger "NA" receives x-go at r4c0
+trigger "KA" receives x-k at r4c1
+trigger "KB" receives x-go at r4c2
+options "NA" { Trigger By Player Collision = No }
+options "KA" { Trigger By Player Collision = No; Active On Game Start = No; Activate when receiving on = x-act }
+options "KB" { Trigger By Player Collision = No }
+text "R3" at r4c3
+
+blocks "NA" {
+  property nope = 7
+  set V = {nope}
+  property nlog = "v=" + V
+}
+blocks "KA" { property klog = {klog} + "k" }
+blocks "KB" {
+  broadcast x-k
+  broadcast x-act
+  broadcast x-k
+}
+blocks "R3" on x-show { text = "F=" + ({fdef} + 1) + " N=" + {nlog} + " K=" + {klog} + " T=" + {tdef} }
+
+# Runtime experiment 3: when do queued broadcasts run — right after the code that sent
+# them, or after every receiver of the current channel?  Also: number + text, wire order.
+layout origin 120,420 gap 90,70
+
+property qlog = "" at r5c0
+property olog = "" at r5c5
+trigger "P1" receives x-go at r5c1
+trigger "P2" receives x-go at r5c2
+trigger "PQ" receives x-q at r5c3
+options "P1" { Trigger By Player Collision = No; When triggered, transmit on = x-pt }
+options "P2" { Trigger By Player Collision = No }
+options "PQ" { Trigger By Player Collision = No }
+trigger "PT" receives x-pt at r6c0
+place trigger "PW" at r6c1
+options "PT" { Trigger By Player Collision = No }
+options "PW" { Trigger By Player Collision = No }
+wire "P1" -> "PW"
+text "R4" at r5c4
+
+blocks "P1" {
+  property qlog = {qlog} + "1"
+  broadcast x-q
+  property olog = {olog} + "code"
+}
+blocks "P2" { property qlog = {qlog} + "2" }
+blocks "PQ" { property qlog = {qlog} + "q" }
+blocks "PT" { property olog = {olog} + "chan" }
+blocks "PW" { property olog = {olog} + "wire" }
+blocks "R4" on x-show { text = "Q=" + {qlog} + " O=" + {olog} }

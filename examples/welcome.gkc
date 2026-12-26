@@ -1,0 +1,38 @@
+# A sign that counts visits: shows options given when a device is placed, a Lifecycle,
+# wires between named connections, and block code that runs on a wire pulse.
+# examples/welcome.map.json is the same map written as a JSON spec.
+#
+#   gkc check    examples/welcome.gkc    # check the script (offline)
+#   gkc rehearse examples/welcome.gkc    # run it against an offline stand-in editor
+#   gkc run      examples/welcome.gkc    # build it in the open map
+
+layout origin 100,120 gap 110,80
+
+# ---- place everything. Options go in { } with the labels the editor shows.
+# A Lifecycle sends on a channel when something happens in the game — here, when it starts.
+place lifecycle "Game start" at r0c0 {
+  Event = Game Start
+  When event occurs, transmit on = game-started
+}
+place property visits at r0c1
+place trigger "Count visit" at r0c2 { Trigger Delay = 1 }
+place button "Visit again" at r1c0 {
+  Button Message = "Visit again"
+  Interaction Duration = 1 Second
+}
+place text "Visits: 0" at r1c2
+
+# ---- set the devices up (each is found by its name)
+property visits = 0
+trigger "Count visit" receives game-started hidden
+text "Visits: 0" size 32
+
+# ---- wires: an output of one device → an input of another, by the editor's names
+wire "Visit again" "Button pressed" -> "Count visit" "Trigger"
+wire "Count visit" "Triggered" -> "Visits: 0" "Run wire pulse block"
+
+# ---- block code. The trigger counts; its wire then makes the sign redraw itself.
+blocks "Count visit": property visits = {visits} + 1
+blocks "Visits: 0" when "On wire pulse" {
+  text = "Visits: " + {visits}
+}

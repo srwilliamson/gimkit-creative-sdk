@@ -4,12 +4,14 @@
  * "When receiving on channel…", "When button pressed", …) and, for channel
  * events, typing the channel. Only then does a Blockly workspace exist.
  *
- * Nothing here is verified against the live editor yet (no session available
- * while this was written), so every step is discovery-driven and returns what
- * it saw; `gkc probe` dumps the same information for a data fix.
+ * The card layout of the Blocks tab and the block editor's header were captured from the
+ * live editor (2026-12). The older "create block code" button path further down has never
+ * been seen live; every step returns what it saw, and `gkc probe` dumps the same
+ * information for a data fix.
  */
 import { cfgLog } from "./configure-log.mjs";
 import { BLOCKLY_SHIM } from "./blockly-shim.mjs";
+import { pickDropdownOption } from "./device-editor.mjs";
 
 /** Run fn(B, ws, arg) in the page with B = gkcBlockly() (live Gimkit has no window.Blockly API). */
 async function withBlockly(page, fnSource, arg = null) {
@@ -25,7 +27,6 @@ async function withBlockly(page, fnSource, arg = null) {
     { shim: BLOCKLY_SHIM, src: fnSource, a: arg },
   );
 }
-import { pickDropdownOption } from "./device-editor.mjs";
 
 const CREATE_RE = /create\s*(new\s*)?block\s*code|add\s*(new\s*)?block\s*code|new\s*block\s*code|^\+?\s*block\s*code$|^create$|^add\s*blocks?$|^\+$/i;
 
@@ -53,9 +54,11 @@ export async function openBlocksTab(page) {
     await page.mouse.click(pt.x, pt.y);
     hit = true;
   } else {
-    hit = await page
-      .getByRole("tab", { name: /^blocks$/i })
-      .first()
+    // A device without block code has no Blocks tab. Asking how many there are answers at
+    // once; clicking one that is not there waited the whole 2 s on every attempt.
+    const tab = page.getByRole("tab", { name: /^blocks$/i }).first();
+    if (!(await tab.count().catch(() => 0))) return false;
+    hit = await tab
       .click({ force: true, timeout: 2000 })
       .then(() => true)
       .catch(() => false);
@@ -81,14 +84,6 @@ export async function hasBlocklyWorkspace(page) {
     const r = svg.getBoundingClientRect();
     return r.width > 50 && r.height > 50;
   }));
-}
-
-/** "N/75 pieces placed" as shown next to the open block-code editor (null when absent). */
-export async function readPiecesPlaced(page) {
-  return page.evaluate(() => {
-    const m = (document.body?.innerText || "").match(/(\d+)\s*\/\s*(\d+)\s*pieces placed/i);
-    return m ? { placed: Number(m[1]), cap: Number(m[2]) } : null;
-  });
 }
 
 async function waitForWorkspace(page, ms = 4000) {
@@ -117,6 +112,60 @@ export async function readSidebarTexts(page) {
   });
 }
 
+const escapeRegExp = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const oneSpaced = (x) => String(x ?? "").replace(/\s+/g, " ").trim();
+
+/**
+ * The flags a pattern is tested with inside the page. A pattern keeps its own flags — the
+ * page used to force "i" on everything, which made an exact channel match impossible.
+ * (Plain strings stay case-insensitive; "g"/"y" would make repeated tests skip matches.)
+ */
+export function testFlags(pattern) {
+  return pattern instanceof RegExp ? pattern.flags.replace(/[gy]/g, "") : "i";
+}
+
+/**
+ * Matches the Blocks-tab card of the block code that listens on `channel`, and nothing
+ * else. Live cards read "When receiving on channel t-show", with a small label "t-show".
+ *
+ * The WHOLE channel must match, capitals included: Gimkit treats "Go" and "go" as two
+ * channels, and a channel called "show" must not open the card of "t-show" (matching any
+ * card that merely contains the name loaded programs into the wrong block code).
+ */
+export function channelCardPattern(channel) {
+  return new RegExp("^(?:When receiving on channel\\s+)?" + escapeRegExp(oneSpaced(channel)) + "$");
+}
+
+/**
+ * Which channel does the open block-code editor say it is for? `texts` are the short
+ * texts beside the editor (its header reads "When receiving on channel t-show").
+ *   "match"   — a header for `channel` is there
+ *   "other"   — a header is there, but only for another channel (`shows` names it)
+ *   "unknown" — no such header was found (nothing can be said either way)
+ */
+export function blockCodeHeaderVerdict(texts, channel) {
+  const want = oneSpaced(channel);
+  let shows = null;
+  for (const text of texts || []) {
+    const m = oneSpaced(text).match(/^When receiving on channel\s+(.+)$/i);
+    if (!m) continue;
+    if (m[1] === want) return { verdict: "match", shows: want };
+    if (shows === null) shows = m[1];
+  }
+  return shows === null ? { verdict: "unknown", shows: null } : { verdict: "other", shows };
+}
+
+/** Read the open editor's header, looking again for up to `ms` while none is shown yet. */
+async function readBlockCodeHeader(page, channel, ms = 1000) {
+  const t0 = Date.now();
+  for (;;) {
+    const texts = await readSidebarTexts(page);
+    const found = blockCodeHeaderVerdict(texts, channel);
+    if (found.verdict !== "unknown" || Date.now() - t0 >= ms) return { ...found, texts };
+    await page.waitForTimeout(200);
+  }
+}
+
 /**
  * Live Gimkit Blocks tab (2026-12-07):
  *   Edit an existing block      ← one card per block code ("When triggered...", …), "…" menu
@@ -127,8 +176,8 @@ export async function readSidebarTexts(page) {
  */
 async function clickBlockCard(page, re, section) {
   const pt = await page.evaluate(
-    ({ src, section: sec }) => {
-      const re = new RegExp(src, "i");
+    ({ src, flags, section: sec }) => {
+      const re = new RegExp(src, flags);
       const headerTop = (txt) => {
         for (const el of document.querySelectorAll("h1, h2, h3, h4, h5, div, span, p")) {
           if (el.children.length > 2) continue;
@@ -163,7 +212,7 @@ async function clickBlockCard(page, re, section) {
       }
       return best;
     },
-    { src: re.source, section },
+    { src: re.source, flags: testFlags(re), section },
   );
   if (!pt) return null;
   await page.mouse.click(pt.x, pt.y);
@@ -174,8 +223,8 @@ async function clickBlockCard(page, re, section) {
 /** Click the largest visible element (right of 40% width) whose text matches. */
 async function clickSidebarText(page, pattern, { minLeft = 0.4 } = {}) {
   const pt = await page.evaluate(
-    ({ src, left }) => {
-      const re = new RegExp(src, "i");
+    ({ src, flags, left }) => {
+      const re = new RegExp(src, flags);
       let best = null;
       for (const el of document.querySelectorAll("button, [role='button'], [role='tab'], [role='menuitem'], [role='option'], li, div, span, p, a")) {
         const t = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
@@ -188,7 +237,7 @@ async function clickSidebarText(page, pattern, { minLeft = 0.4 } = {}) {
       }
       return best;
     },
-    { src: pattern.source || String(pattern), left: minLeft },
+    { src: pattern.source || String(pattern), flags: testFlags(pattern), left: minLeft },
   );
   if (!pt) return null;
   await page.mouse.click(pt.x, pt.y);
@@ -215,36 +264,48 @@ function eventPattern(event) {
   if (!event) return null;
   if (event.kind === "channel") return /receiv|channel|signal/i;
   if (event.kind === "triggered") return /when\s*triggered|triggered/i;
-  if (event.kind === "custom") return new RegExp(String(event.label).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+  if (event.kind === "custom") return new RegExp(escapeRegExp(event.label), "i");
   return null;
 }
 
 /**
  * Make sure a Blockly workspace for `event` is open in the device's Blocks tab.
- *   1. Workspace already open → done (unless a block-code list shows several and one matches the channel).
- *   2. Existing list entry matching the channel/event → click it.
- *   3. Otherwise: click "create block code", choose the event, type the channel.
+ *   1. Workspace already open → use it.
+ *   2. Existing list entry for exactly this channel / this event → click it.
+ *   3. Otherwise: create a block code for the event (and type the channel).
+ * For a channel event the open editor's header is then checked: when it names ANOTHER
+ * channel, the editor is closed and { ok: false, reason: "wrong-block-code" } comes back,
+ * before anything is built into somebody else's block code.
  * Returns { ok, method, seen } — `seen` carries the sidebar texts for diagnosis.
  */
-export async function ensureBlockWorkspace(page, { event = null, deviceName = "" } = {}) {
+export async function ensureBlockWorkspace(page, { event = null } = {}) {
+  const res = await openWorkspaceFor(page, event);
+  if (!res.ok || !event || event.kind !== "channel") return res;
+  const header = await readBlockCodeHeader(page, event.channel);
+  if (header.verdict !== "other") {
+    if (header.verdict === "unknown") cfgLog(`  [blocks] no "When receiving on channel …" header found beside the editor — cannot confirm the channel`);
+    return res;
+  }
+  cfgLog(`  [blocks] WRONG block code: the editor is for channel "${header.shows}", wanted "${event.channel}" — closing it`);
+  await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(500);
+  return { ok: false, method: res.method, reason: "wrong-block-code", shows: header.shows, seen: { ...res.seen, header: header.texts.slice(0, 25) } };
+}
+
+async function openWorkspaceFor(page, event) {
   const seen = { sidebar: [], menu: [] };
   const evRe = eventPattern(event);
 
-  if (await hasBlocklyWorkspace(page)) {
-    // A list of block codes may still be showing; prefer the one for our channel.
-    if (event && event.kind === "channel") {
-      const entry = await clickSidebarText(page, new RegExp(String(event.channel).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")).catch(() => null);
-      if (entry) cfgLog(`  [blocks] selected block code entry "${entry}"`);
-    }
-    return { ok: true, method: "already-open", seen };
-  }
+  // An editor that is open already is taken as it is. Nothing is clicked "by channel name"
+  // here: with the editor open, the only texts that contain the name are its own header —
+  // or, for a channel called "channel", the "Channel Browser" button.
+  if (await hasBlocklyWorkspace(page)) return { ok: true, method: "already-open", seen };
 
   seen.sidebar = await readSidebarTexts(page);
   cfgLog(`  [blocks] no workspace yet; sidebar: ${JSON.stringify(seen.sidebar.slice(0, 25))}`);
 
-  // 2a. Live layout: "Edit an existing block" card for this event / channel.
-  const esc = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const existingRe = event && event.kind === "channel" ? new RegExp(esc(event.channel), "i") : evRe || /^when\s/i;
+  // 2a. Live layout: "Edit an existing block" card for this event / exactly this channel.
+  const existingRe = event && event.kind === "channel" ? channelCardPattern(event.channel) : evRe || /^when\s/i;
   const existing = await clickBlockCard(page, existingRe, "existing");
   if (existing && (await waitForWorkspace(page, 4000))) return { ok: true, method: `existing-card:${existing}`, seen };
   // 2b. Live layout: create from the "Create a new block" card for the event.
@@ -260,7 +321,7 @@ export async function ensureBlockWorkspace(page, { event = null, deviceName = ""
 
   // 2c. Other layouts: an existing block-code entry for this channel/event?
   if (event && event.kind === "channel") {
-    const hit = await clickSidebarText(page, new RegExp(String(event.channel).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"));
+    const hit = await clickSidebarText(page, channelCardPattern(event.channel));
     if (hit && (await waitForWorkspace(page, 2500))) return { ok: true, method: `existing-entry:${hit}`, seen };
   } else if (evRe) {
     const hit = await clickSidebarText(page, evRe);
@@ -288,10 +349,10 @@ export async function ensureBlockWorkspace(page, { event = null, deviceName = ""
     chosen = (await clickSidebarText(page, evRe, { minLeft: 0 })) || null;
     if (!chosen) {
       const opt = seen.menu.find((t) => evRe.test(t));
-      if (opt && (await pickDropdownOption(page, opt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))) chosen = opt;
+      if (opt && (await pickDropdownOption(page, escapeRegExp(opt)))) chosen = opt;
     }
   } else if (seen.menu.length) {
-    chosen = (await clickSidebarText(page, new RegExp(seen.menu[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"), { minLeft: 0 })) || null;
+    chosen = (await clickSidebarText(page, new RegExp(escapeRegExp(seen.menu[0]), "i"), { minLeft: 0 })) || null;
   }
   if (chosen) cfgLog(`  [blocks] chose event "${chosen}"`);
   await page.waitForTimeout(500);
@@ -321,7 +382,7 @@ export async function ensureBlockWorkspace(page, { event = null, deviceName = ""
       await page.keyboard.press("Delete").catch(() => {});
       await page.keyboard.type(String(event.channel), { delay: 40 });
       await page.waitForTimeout(400);
-      if (!(await pickDropdownOption(page, String(event.channel).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))) {
+      if (!(await pickDropdownOption(page, escapeRegExp(event.channel)))) {
         await page.keyboard.press("Enter").catch(() => {});
       }
       await page.waitForTimeout(300);
@@ -437,4 +498,164 @@ export async function waitForSave(page, { maxMs = 8000, idleMs = 1500 } = {}) {
   }
   await page.waitForTimeout(idleMs).catch(() => {});
   return { waitedMs: Date.now() - t0, sawSaving };
+}
+
+// ---------------------------------------------------------------- building block code (UI mode)
+/**
+ * Runs in the page: load a compiled block-code workspace (the JSON `compileProgram`
+ * produces, same shape Gimkit stores) into the open Blockly workspace using only the
+ * workspace's own API — live Gimkit does not expose `Blockly.serialization`.
+ *
+ * arg: { workspace, clear, cap }.  Returns { ok, reason?, built, expected, blockCount, appended }.
+ * Exported as source so the tests can run it against a mock workspace.
+ */
+export const LOAD_WORKSPACE_SOURCE = String((B, ws, arg) => {
+  const out = { ok: false, built: 0, expected: 0, blockCount: 0, appended: false };
+  if (!ws) return { ...out, reason: "no-workspace" };
+  const tops = (arg.workspace && arg.workspace.blocks && arg.workspace.blocks.blocks) || [];
+  const count = (s) => {
+    let n = 1;
+    for (const k of Object.keys(s.inputs || {})) if (s.inputs[k].block) n += count(s.inputs[k].block);
+    if (s.next && s.next.block) n += count(s.next.block);
+    return n;
+  };
+  out.expected = tops.reduce((n, t) => n + count(t), 0);
+  const all = () => (ws.getAllBlocks ? ws.getAllBlocks(false) : []);
+  const before = all().length;
+  const existing = arg.clear ? 0 : before;
+  // Replacing: the new program is built beside the old one, and the old one is removed only when
+  // the new one is complete — so a build that fails leaves the block code as it was. Only when
+  // the two together would not fit under the block cap does the old one have to go first.
+  const oldTops = arg.clear ? ws.getTopBlocks(false).slice() : [];
+  const keepOldUntilBuilt = !!arg.clear && (!arg.cap || before + out.expected <= arg.cap);
+  if (arg.cap && existing + out.expected > arg.cap) {
+    return { ...out, blockCount: existing, reason: `over-block-cap:${existing + out.expected}` };
+  }
+  // A block type this editor does not have is found before anything is touched: each type is
+  // made once and thrown away again. (Variable blocks are left out — making one creates a variable.)
+  const types = [];
+  const collect = (s) => {
+    if (!types.includes(s.type)) types.push(s.type);
+    for (const k of Object.keys(s.inputs || {})) if (s.inputs[k].block) collect(s.inputs[k].block);
+    if (s.next && s.next.block) collect(s.next.block);
+  };
+  tops.forEach(collect);
+  // (Not in a block code that is full: the try-out block would be one block too many for a moment.)
+  const roomToTry = !arg.cap || before + 1 <= arg.cap;
+  for (const type of roomToTry ? types : []) {
+    if (type === "variables_set" || type === "variables_get" || type === "math_change") continue;
+    const there = new Set(all());
+    let failed = null;
+    try {
+      ws.newBlock(type);
+    } catch (err) {
+      failed = String((err && err.message) || err);
+    }
+    // Whatever the try made (the block, and any block it brought with it) goes again.
+    for (const b of all()) {
+      if (there.has(b) || b.disposed) continue;
+      try {
+        b.dispose(false);
+      } catch (e) {
+        /* gone with its parent */
+      }
+    }
+    if (failed) return { ...out, blockCount: all().length, reason: failed };
+  }
+  const made = [];
+  try {
+    // Where an appended chain continues: the tail of the existing top-level statement chain.
+    let tail = null;
+    if (arg.clear) {
+      if (!keepOldUntilBuilt) for (const b of oldTops) b.dispose(false);
+    } else {
+      const chains = ws.getTopBlocks(true).filter((b) => b.nextConnection && !b.outputConnection);
+      tail = chains[0] || null;
+      while (tail && tail.getNextBlock && tail.getNextBlock()) tail = tail.getNextBlock();
+    }
+    const varIds = {};
+    for (const v of (arg.workspace && arg.workspace.variables) || []) {
+      let model = (ws.getVariable && ws.getVariable(v.name)) || null;
+      if (!model && ws.createVariable) model = ws.createVariable(v.name, "", v.id);
+      varIds[v.id] = model && model.getId ? model.getId() : v.id;
+    }
+    const build = (state) => {
+      const b = ws.newBlock(state.type);
+      made.push(b);
+      out.built += 1;
+      if (state.extraState !== undefined && state.extraState !== null) {
+        if (typeof state.extraState === "string") {
+          if (typeof b.domToMutation !== "function") throw new Error(`${state.type} cannot take a mutation`);
+          b.domToMutation(new DOMParser().parseFromString(state.extraState, "text/xml").documentElement);
+        } else if (typeof b.loadExtraState === "function") b.loadExtraState(state.extraState);
+        else throw new Error(`${state.type} cannot take extra state`);
+      }
+      for (const name of Object.keys(state.fields || {})) {
+        const field = b.getField(name);
+        if (!field) throw new Error(`${state.type} has no field ${name}`);
+        const value = state.fields[name];
+        field.setValue(value && typeof value === "object" && value.id ? varIds[value.id] || value.id : value);
+      }
+      if (b.initSvg) b.initSvg();
+      for (const name of Object.keys(state.inputs || {})) {
+        const child = state.inputs[name].block;
+        if (!child) continue;
+        const input = b.getInput(name);
+        if (!input || !input.connection) throw new Error(`${state.type} has no input ${name}`);
+        const cb = build(child);
+        const conn = cb.outputConnection || cb.previousConnection;
+        if (!conn) throw new Error(`${child.type} cannot be plugged into ${state.type}.${name}`);
+        input.connection.connect(conn);
+        if (input.connection.targetBlock() !== cb) throw new Error(`${child.type} did not stay in ${state.type}.${name}`);
+      }
+      if (state.next && state.next.block) {
+        const nb = build(state.next.block);
+        if (!b.nextConnection || !nb.previousConnection) throw new Error(`${state.next.block.type} cannot follow ${state.type}`);
+        b.nextConnection.connect(nb.previousConnection);
+        if (b.getNextBlock() !== nb) throw new Error(`${state.next.block.type} did not stay under ${state.type}`);
+      }
+      if (b.render) b.render();
+      return b;
+    };
+    for (const top of tops) {
+      const b = build(top);
+      if (tail && tail.nextConnection && b.previousConnection) {
+        tail.nextConnection.connect(b.previousConnection);
+        out.appended = tail.getNextBlock() === b;
+        if (!out.appended) throw new Error("the new blocks did not attach under the existing ones");
+        tail = b;
+        while (tail.getNextBlock && tail.getNextBlock()) tail = tail.getNextBlock();
+      } else if (b.moveBy) b.moveBy(Number(top.x) || 20, Number(top.y) || 20);
+    }
+    // The new program is complete: now the old one goes.
+    if (keepOldUntilBuilt) {
+      for (const b of oldTops) if (!b.disposed) b.dispose(false);
+    }
+  } catch (err) {
+    // Never leave half a program behind: remove what this call created.
+    for (const b of made.reverse()) {
+      try {
+        if (!b.disposed) b.dispose(false);
+      } catch (e) {
+        /* already gone with its parent */
+      }
+    }
+    const lost = !!arg.clear && !keepOldUntilBuilt && before > 0;
+    return { ...out, blockCount: all().length, reason: `${String((err && err.message) || err)}${lost ? " — the block code that was there had to be removed first and is now empty" : ""}` };
+  }
+  out.blockCount = all().length;
+  if (out.blockCount !== existing + out.expected) return { ...out, reason: `block-count-mismatch:${out.blockCount}/${existing + out.expected}` };
+  return { ...out, ok: true };
+});
+
+/**
+ * Build a block program in the open block-code workspace. The program is compiled
+ * offline (src/blockjson.mjs) to exactly the blocks Gimkit runs, so a program the
+ * device cannot run fails here, before anything in the editor changes.
+ *
+ * Returns { ok, reason?, built, expected, blockCount, errors? }.
+ */
+export async function buildProgramInWorkspace(page, compiled, { clear = true, cap = 75 } = {}) {
+  if (compiled.errors && compiled.errors.length) return { ok: false, reason: compiled.errors[0], errors: compiled.errors, built: 0, expected: compiled.pieces };
+  return withBlockly(page, LOAD_WORKSPACE_SOURCE, { workspace: compiled.workspace, clear, cap });
 }

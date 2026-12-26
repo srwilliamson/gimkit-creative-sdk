@@ -1,0 +1,10 @@
+{
+  "comment": "Text shown by each Text device about 9 s into a live test game (2026-12-24).",
+  "texts": {
+    "WT": "pulse",
+    "R1": "A=acb B=chancode C=sp D=trig",
+    "R2": "E=2 J=1 I=no",
+    "R3": "F=3 N=v=undefined K=k T=hello there",
+    "R4": "Q=12q O=chancodewire"
+  }
+}

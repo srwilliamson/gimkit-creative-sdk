@@ -7,20 +7,49 @@ import { CONFIG } from "./config.mjs";
 
 const LOG_PATH = path.join(CONFIG.outputDir, "configure.log");
 const CFG_VERBOSE = process.env.GKC_CFG_VERBOSE === "1";
+/** configure.log grows with every click run; past this size a new one is started. */
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
+let sizeChecked = false;
+
+/**
+ * Start a fresh log once `file` has grown past `maxBytes`. The old one is kept beside it
+ * as "<name>.prev.log" (replacing the one before), so the last runs stay readable.
+ * Returns true when the file was moved aside.
+ */
+export function rotateLogIfLarge(file, maxBytes = MAX_LOG_BYTES) {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return false;
+    fs.renameSync(file, file.replace(/(\.log)?$/, ".prev.log"));
+    return true;
+  } catch {
+    return false; // no log yet, or it cannot be moved: keep appending to it
+  }
+}
+
+function appendLine(line) {
+  try {
+    fs.mkdirSync(CONFIG.outputDir, { recursive: true });
+    if (!sizeChecked) {
+      sizeChecked = true; // once per run is enough
+      rotateLogIfLarge(LOG_PATH);
+    }
+    fs.appendFileSync(LOG_PATH, line + "\n", "utf8");
+  } catch {
+    /* logging must never fail the action it describes */
+  }
+}
 
 /** Detailed line → configure.log; terminal only if GKC_CFG_VERBOSE=1 or forceConsole. */
 export function cfgLog(msg, { console: forceConsole = false } = {}) {
   const line = `[${new Date().toISOString()}] [CFG] ${msg}`;
-  fs.mkdirSync(CONFIG.outputDir, { recursive: true });
-  fs.appendFileSync(LOG_PATH, line + "\n", "utf8");
+  appendLine(line);
   if (CFG_VERBOSE || forceConsole) console.log(line);
 }
 
 /** Always print one-line progress to terminal + log file. */
 export function cfgLogSummary(msg) {
   const line = `[${new Date().toISOString()}] [CFG] ${msg}`;
-  fs.mkdirSync(CONFIG.outputDir, { recursive: true });
-  fs.appendFileSync(LOG_PATH, line + "\n", "utf8");
+  appendLine(line);
   console.log(line);
 }
 
@@ -126,13 +155,4 @@ export function cfgLogProbe(tag, probe) {
   if (probe.dropdownOptions?.length) {
     cfgLog(`${tag} dropdown open: [${probe.dropdownOptions.join(", ")}]`);
   }
-}
-
-export function resetConfigureLog() {
-  fs.mkdirSync(CONFIG.outputDir, { recursive: true });
-  fs.writeFileSync(
-    LOG_PATH,
-    `# Configure debug log — paste this file when asking for help\n# Generated ${new Date().toISOString()}\n\n`,
-    "utf8",
-  );
 }

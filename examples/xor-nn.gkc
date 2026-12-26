@@ -2,12 +2,14 @@
 # Same network as gimkit-creative-nn-builder, expressed in the SDK command language.
 # Weights are stored ×100 because Gimkit properties only hold integers.
 #
-#   gkc plan examples/xor-nn.gkc        # print the click plan (offline)
-#   gkc run  examples/xor-nn.gkc        # build it live
+#   gkc check    examples/xor-nn.gkc    # check the script (offline)
+#   gkc plan     examples/xor-nn.gkc    # print what each line would do (offline)
+#   gkc rehearse examples/xor-nn.gkc    # run it against an offline stand-in editor
+#   gkc run      examples/xor-nn.gkc    # build it in the open map
 
-layout origin 72,72 gap 95,68
+layout origin 100,120 gap 95,68
 
-# ---- place everything first (Devices panel stays open between placements)
+# ---- place everything first (the lines after these find each device by its name)
 place text "=== XOR NN 2-2-1 ===" at r0c0
 place property input1     at r1c0
 place property input2     at r1c1
@@ -36,12 +38,12 @@ place button  "In2 OFF" at r9c0
 place text "net_output is x100: ~100 = true, ~0 = false" at r9c1
 place text "XOR = ?" at r9c2
 
-# ---- text devices (content = name; positions resolved from the place lines)
+# ---- text devices (what they show is also their name)
 text "=== XOR NN 2-2-1 ==="
 text "net_output is x100: ~100 = true, ~0 = false"
 text "XOR = ?"
 
-# ---- properties (positions resolved by name from the place lines above)
+# ---- properties (found by name: the place lines above put them on the map)
 property input1     = 0
 property input2     = 0
 property weight1-1  = -80

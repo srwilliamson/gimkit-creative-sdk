@@ -2,9 +2,10 @@
  * Generic device options: find a sidebar label ("Trigger Delay", "Visible In-Game",
  * "Button Message", ...) and drive the control right below it — ant-select, switch,
  * checkbox, input or textarea — with real keyboard/mouse events, then reopen the
- * device and read the value back. Labels are matched case-insensitively by regex
- * so the same code serves the dedicated `hidden` / `delay N` syntax and the escape
- * hatch `option "Device" "Label" = value`.
+ * device and read the value back. (A value the freshly opened device already shows is
+ * accepted as it is: nothing is written and nothing reopened.) Labels are matched
+ * case-insensitively by regex so the same code serves the dedicated `hidden` / `delay N`
+ * syntax and the escape hatch `option "Device" "Label" = value`.
  */
 import { dismissDevicePanel } from "./editor-actions.mjs";
 import { cfgLog } from "./configure-log.mjs";
@@ -132,13 +133,41 @@ function wantWords(value) {
   return [String(value)];
 }
 
-/** Compare a read-back value with the requested one (booleans accept Yes/No etc.). */
+/**
+ * Compare a read-back value with the requested one, the forgiving way a dropdown is
+ * matched: booleans accept Yes/No etc., numbers compare as numbers, words ignore capitals.
+ */
 export function optionValueMatches(want, got) {
   const g = String(got ?? "").trim().toLowerCase();
   if (want === true) return TRUE_WORDS.some((w) => w.toLowerCase() === g) || g === "true" || g === "1";
   if (want === false) return FALSE_WORDS.some((w) => w.toLowerCase() === g) || g === "false" || g === "0";
-  if (typeof want === "number") return Number(g) === want;
+  // An empty box is not the number 0 (Number("") is 0, which made "nothing read" pass as 0).
+  if (typeof want === "number") return g !== "" && Number(g) === want;
   return String(want).trim().toLowerCase() === g;
+}
+
+/** Controls where the value is one of a fixed list of choices (matched without regard to capitals). */
+const CHOICE_KINDS = new Set(["select", "radio", "switch", "checkbox"]);
+const ON_WORD = /^(yes|true|on|1)$/i;
+const OFF_WORD = /^(no|false|off|0)$/i;
+
+/**
+ * Does a control of this `kind` show the wanted value?
+ *
+ * Choices (dropdown, radio, switch, checkbox) are matched the forgiving way they are
+ * picked. Typed text (input, textarea, autocomplete — channels, messages, names) must be
+ * exactly the same, capitals included: Gimkit stores text exactly as written and treats
+ * "Go" and "go" as two different channels. Numbers always compare as numbers.
+ */
+export function optionShows(want, shown, kind = "input") {
+  if (kind === "switch" || kind === "checkbox") {
+    // A switch reads back as "true" / "false"; accept the same on/off words it is driven with.
+    const w = String(want).trim();
+    const s = String(shown ?? "").trim().toLowerCase();
+    if ((ON_WORD.test(w) || OFF_WORD.test(w)) && (s === "true" || s === "false")) return ON_WORD.test(w) === (s === "true");
+  }
+  if (typeof want === "boolean" || typeof want === "number" || CHOICE_KINDS.has(kind)) return optionValueMatches(want, shown);
+  return String(want).trim() === String(shown ?? "").trim();
 }
 
 async function pickRadioOption(page, words) {
@@ -192,7 +221,7 @@ async function driveOptionField(page, field, value) {
       await page.waitForTimeout(350);
     }
   } else if (field.kind === "switch" || field.kind === "checkbox") {
-    const wantOn = value === true || /^(yes|true|on|1)$/i.test(String(value));
+    const wantOn = value === true || ON_WORD.test(String(value).trim());
     const isOn = field.current === "true";
     if (wantOn !== isOn) {
       await page.mouse.click(field.x, field.y);
@@ -240,7 +269,7 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
   const pattern = labelPattern || String(label).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   cfgLog(`========== Option "${item.name}" [${label || pattern}] = ${JSON.stringify(value)} ==========`);
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const opened = await openDeviceForItem(page, item, { preferLabel: false, preferCoords: true });
+    const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
     await clickAllOptionsTab(page);
     await page.waitForTimeout(300);
@@ -250,24 +279,44 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
       return { ok: false, reason: field.reason, labels: field.labels };
     }
     cfgLog(`  [option] label="${field.label}" kind=${field.kind} current="${field.current}"`);
+    // Already as wanted: what a freshly opened device shows is what Gimkit has saved, so
+    // there is nothing to write and nothing a second open could add.
+    if (optionShows(value, field.current, field.kind)) {
+      await dismissDevicePanel(page);
+      cfgLog(`  [option] already ${JSON.stringify(value)} — nothing to write`);
+      return { ok: true, read: field.current, label: field.label, kind: field.kind, unchanged: true };
+    }
     const immediate = await driveOptionField(page, field, value);
     await dismissDevicePanel(page);
 
+    // Reopen and read back. `read` stays null when the device could not be reopened or the
+    // option not found again: that proves nothing, so it never counts as saved (an empty
+    // read used to pass for a wanted 0 or "").
     const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
-    let read = "";
+    let read = null;
+    let kind = field.kind;
     if (await openDeviceAt(page, at.x, at.y, { anyDevice: true })) {
       await clickAllOptionsTab(page);
       await page.waitForTimeout(250);
       const again = await locateOptionField(page, pattern);
-      read = again.ok ? again.current : "";
+      if (again.ok) {
+        read = again.current;
+        kind = again.kind;
+      }
     }
     await dismissDevicePanel(page);
-    const ok = optionValueMatches(value, read);
-    cfgLog(`  [option] want=${JSON.stringify(value)} immediate="${immediate}" readBack="${read}" ok=${ok} attempt=${attempt}`);
+    const ok = read !== null && optionShows(value, read, kind);
+    cfgLog(`  [option] want=${JSON.stringify(value)} immediate="${immediate}" readBack=${read === null ? "(could not reopen)" : `"${read}"`} ok=${ok} attempt=${attempt}`);
     if (ok) return { ok: true, read, label: field.label, kind: field.kind };
-    if (attempt === 2) return { ok: false, reason: "option-not-persisted", read, label: field.label, kind: field.kind };
+    if (attempt === 2) return { ok: false, reason: optionFailure(value, read), read: read ?? "", label: field.label, kind: field.kind };
   }
   return { ok: false, reason: "option-not-persisted" };
+}
+
+/** Why an option counts as not saved, in words. Keeps the short code first (logs and retries look for it). */
+export function optionFailure(want, read) {
+  if (read === null) return "option-not-persisted: the device could not be opened again to check what Gimkit saved";
+  return `option-not-persisted: after reopening it shows "${read}" (wanted ${JSON.stringify(want)})`;
 }
 
 /** Read all short labels of the open device panel (for `gkc probe`). */

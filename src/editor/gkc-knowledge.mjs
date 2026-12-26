@@ -1,6 +1,7 @@
 /**
- * Gimkit Creative (GKC) — URLs, UI modes, hotkeys, device workflow.
- * Sources: GKC docs, beginner handbooks, forum NN builds.
+ * Gimkit Creative (GKC) — the editor's addresses and hotkeys, and how to tell which
+ * screen a tab is on. Device types, options, block types and limits live in the catalog
+ * captured from the live editor (src/data/catalog.json), not here.
  */
 
 export const GKC = {
@@ -17,106 +18,6 @@ export const GKC = {
     eraser: "q",
     duplicateDevice: "c",
     dismissMenu: "Escape",
-  },
-
-  /** Corner UI (edit/build mode) */
-  ui: {
-    add: { corner: "top-right", label: "+ / Add", hotkey: "e" },
-    erase: { corner: "top-left", label: "Eraser" },
-    layers: { corner: "top-left", label: "Layers" },
-    options: { corner: "bottom-left", label: "Gear / Options" },
-    playtest: { corner: "bottom-right", label: "Start Game" },
-    mapCode: { corner: "top-center", label: "Map / join code" },
-  },
-
-  /** Add menu categories */
-  addCategories: ["Terrain", "Props", "Devices", "Wires"],
-
-  /** Device palette search names (exact UI labels) */
-  deviceNames: {
-    property: "Property",
-    trigger: "Trigger",
-    button: "Button",
-    counter: "Counter",
-    text: "Text",
-    lifecycle: "Lifecycle",
-  },
-
-  /** Devices that support Blockly (single source of truth — actions.mjs derives BLOCK_DEVICES from it) */
-  blockDevices: [
-    "Trigger",
-    "Item Granter",
-    "Text",
-    "Knockout Manager",
-    "Popup",
-    "Notification",
-    "Questioner",
-    "Game Overlay",
-    "Tag Zone",
-    "Inventory Item Manager",
-    "Zone",
-    "Vending Machine",
-    "Dialogue",
-    "Voting",
-    "Queue",
-    "Crafting Table",
-  ],
-
-  /** Block-code events as they appear in the Blocks tab's "create block code" chooser */
-  blockEvents: {
-    channel: "When receiving on channel",
-    triggered: "When triggered",
-    buttonPressed: "When button pressed",
-  },
-
-  /** Block limits */
-  limits: {
-    blockPiecesPerWorkspace: 75,
-    memoryPerBlockWorkspace: 500,
-    mapMemoryCap: 100_000,
-    propertyDevicesApprox: 128,
-  },
-
-  /** Device placement workflow from community guides */
-  placeWorkflow: [
-    "Open Add menu (+ top-right, or press E)",
-    "Click Devices category (right panel — use search box)",
-    "Type device name in search (Property, Trigger, Button, Text)",
-    "Click the device tile in the right panel",
-    "Click on the map to place",
-    "Click placed device → All Options to rename/configure; Blocks tab for triggers",
-  ],
-
-  /** Editing placed devices */
-  editDevice: {
-    open: "Click the device on the map → left/right settings panel opens",
-    tabs: ["All Options", "Blocks", "Appearance"],
-    property: {
-      nameField: "Property name (global string key used in block code Get Property)",
-      defaultValue: "Starting number value",
-      scope: "Global / Player / Team — use Global for NN",
-    },
-    trigger: {
-      channels: "All Options → When receiving on channel → type channel name",
-      blocks: "Blocks tab → When triggered / When receiving on channel → stack blocks",
-    },
-    button: {
-      channel: "All Options → When button pressed → Transmit on channel",
-    },
-    text: {
-      content: "All Options → text field",
-    },
-    duplicate: "Hover device → press C → click to place copy",
-    erase: "Q for eraser, or top-left eraser button",
-    layers: "Top-left layers button — reorder props/devices",
-  },
-
-  /** Gear menu (bottom-left) */
-  optionsMenu: {
-    mapOptions: "Teams, duration, win condition",
-    editingOptions: "Grid snap, show grid, player speed while editing, memory bar",
-    permissions: "Who can edit when collaborating on host",
-    publish: "Showcase & save / publish to Discovery",
   },
 };
 
@@ -203,10 +104,21 @@ export async function scanEditorState(page) {
 
 export function scoreGkcPage(url, title = "") {
   let score = 0;
-  if (/gimkit\.com/i.test(url)) score += 20;
-  if (/\/edit\b/i.test(url)) score += 80;
-  if (/\/host\b/i.test(url)) score += 75;
-  if (/\/creative\b/i.test(url)) score += 40;
+  let host = "";
+  let pathname = "";
+  try {
+    const u = new URL(url);
+    host = u.hostname;
+    pathname = u.pathname;
+  } catch {
+    /* not a URL */
+  }
+  // Only a tab that is ON gimkit.com counts — not another site whose address mentions it.
+  if (!/(^|\.)gimkit\.com$/i.test(host)) return url === "about:blank" ? -100 : 0;
+  score += 20;
+  if (/^\/edit\b/i.test(pathname)) score += 80;
+  if (/^\/host\b/i.test(pathname)) score += 75;
+  if (/^\/creative\b/i.test(pathname)) score += 40;
   if (/host\s*\|\s*gimkit/i.test(title)) score += 30;
   if (/creative|gimkit creative/i.test(title)) score += 10;
   if (url === "about:blank") score -= 100;

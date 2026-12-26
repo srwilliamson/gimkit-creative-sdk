@@ -1,0 +1,1497 @@
+/**
+ * The click ("ui") driver: src/actions.mjs, src/probe.mjs and src/editor/*.
+ *
+ * The driver itself clicks a real page and cannot run offline. What is tested here:
+ *   - its pure rules (what counts as "the same" name / channel / option value, which
+ *     search result and which block-code card to pick, how settings are read);
+ *   - the JSON block loader, run against a small fake of Blockly;
+ *   - its decisions (skip when already set, never pass when the re-check could not be
+ *     done), run against scripted fake pages. A fake page answers the driver's page
+ *     scripts with canned values, so these tests prove what the driver DOES with what it
+ *     sees — not that it sees the real editor correctly.
+ *
+ * Ported from the old single-file suite: device type names, the place recipe, and
+ * optionValueMatches. Changed on purpose since then: an empty box no longer equals the
+ * number 0, and typed text / names / channels are compared with capitals.
+ */
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { group, test, assert } from "./harness.mjs";
+import { envNumber, CONFIG } from "../src/editor/config.mjs";
+import { rotateLogIfLarge } from "../src/editor/configure-log.mjs";
+import { GKC, parseMapId } from "../src/editor/gkc-knowledge.mjs";
+import { chooseDeviceResult, isDeviceResult } from "../src/editor/editor-actions.mjs";
+import { headingsFit } from "../src/editor/device-editor.mjs";
+import { findDevice as findCatalogDevice } from "../src/catalog.mjs";
+import { cdpEndpoint } from "../src/editor/browser-launch.mjs";
+import { loginTimeoutMs } from "../src/editor/gkc-login.mjs";
+import { optionValueMatches, optionShows, optionFailure, setDeviceOption } from "../src/editor/device-options.mjs";
+import {
+  sameName,
+  propertyAlreadySet,
+  propertyVerdict,
+  selectIndexUnderHeading,
+  channelFailure,
+  textFailure,
+  clickAllOptionsTab,
+  configureTextLabel,
+  configureTriggerChannel,
+  configureButtonChannel,
+} from "../src/editor/device-editor.mjs";
+import {
+  channelCardPattern,
+  blockCodeHeaderVerdict,
+  testFlags,
+  ensureBlockWorkspace,
+  openBlocksTab,
+  LOAD_WORKSPACE_SOURCE,
+  buildProgramInWorkspace,
+  countWorkspaceBlocks,
+  hasBlocklyWorkspace,
+} from "../src/editor/block-code.mjs";
+import {
+  DIRECT_ONLY,
+  UI_KINDS,
+  DEVICE_TYPES,
+  uiSupport,
+  uiBlockEvent,
+  executeAction,
+  optionList,
+  optionProblem,
+  describeAction,
+  normalizeDeviceType,
+} from "../src/actions.mjs";
+import { probeTarget, probeEditor } from "../src/probe.mjs";
+import { parseProgram, compileBlocks } from "../src/blocks.mjs";
+import { parseScript, Layout } from "../src/index.mjs";
+
+// ------------------------------------------------------------------ helpers
+
+/**
+ * Run a page script the way Playwright does: from its source text, as ordinary (not
+ * strict) script, with the given browser globals. (Calling the function object directly
+ * would run it as strict module code, where `eval("function f(){}")` does not define f.)
+ */
+async function runAsPageScript(fn, arg, globals = {}) {
+  const saved = {};
+  for (const name of Object.keys(globals)) {
+    saved[name] = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value: globals[name], configurable: true, writable: true });
+  }
+  try {
+    return await new Function(`return (${String(fn)});`)()(arg);
+  } finally {
+    for (const name of Object.keys(globals)) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+  }
+}
+
+/** While `fn` runs, time only passes when the fake page is told to wait. */
+async function withFakeClock(fn) {
+  const real = Date.now;
+  const clock = { now: real.call(Date) };
+  Date.now = () => clock.now;
+  try {
+    return await fn(clock);
+  } finally {
+    Date.now = real;
+  }
+}
+
+function unexpectedScript(fn) {
+  return new Error(`fake page: a page script this test does not expect: ${String(fn).replace(/\s+/g, " ").slice(0, 100)}`);
+}
+
+// ------------------------------------------------------------------ settings
+group("ui: settings from the environment");
+
+test("envNumber keeps 0, and falls back only when unset, not a number or below the least", () => {
+  assert.equal(envNumber("0", 900), 0);
+  assert.equal(envNumber("250", 900), 250);
+  assert.equal(envNumber(" 12.5 ", 900), 12.5);
+  assert.equal(envNumber(undefined, 900), 900);
+  assert.equal(envNumber(null, 900), 900);
+  assert.equal(envNumber("", 900), 900);
+  assert.equal(envNumber("   ", 900), 900);
+  assert.equal(envNumber("fast", 900), 900);
+  assert.equal(envNumber("Infinity", 900), 900);
+  assert.equal(envNumber("-5", 900), 900);
+  assert.equal(envNumber("0", 95, { min: 1 }), 95);
+  assert.equal(envNumber("1", 95, { min: 1 }), 1);
+});
+
+test("CONFIG holds only settings something reads", () => {
+  assert.deepEqual(Object.keys(CONFIG).sort(), ["creativeUrl", "minScreenGapX", "minScreenGapY", "outputDir", "placeDelayMs", "profileDir"]);
+  for (const gone of ["searchTimeoutMs", "mapZoom", "mapScanStep"]) assert.ok(!(gone in CONFIG), gone);
+  assert.ok(CONFIG.minScreenGapX >= 1 && CONFIG.minScreenGapY >= 1);
+  assert.ok(Number.isFinite(CONFIG.placeDelayMs) && CONFIG.placeDelayMs >= 0);
+});
+
+test("the login wait has a least of 1 ms and a 15 minute default", () => {
+  const before = process.env.GKC_LOGIN_TIMEOUT_MS;
+  try {
+    delete process.env.GKC_LOGIN_TIMEOUT_MS;
+    assert.equal(loginTimeoutMs(), 15 * 60 * 1000);
+    process.env.GKC_LOGIN_TIMEOUT_MS = "0";
+    assert.equal(loginTimeoutMs(), 15 * 60 * 1000);
+    process.env.GKC_LOGIN_TIMEOUT_MS = "2000";
+    assert.equal(loginTimeoutMs(), 2000);
+    process.env.GKC_LOGIN_TIMEOUT_MS = "soon";
+    assert.equal(loginTimeoutMs(), 15 * 60 * 1000);
+  } finally {
+    if (before === undefined) delete process.env.GKC_LOGIN_TIMEOUT_MS;
+    else process.env.GKC_LOGIN_TIMEOUT_MS = before;
+  }
+});
+
+test("a Chrome debugging address: a port, a full address, or host:port", () => {
+  assert.equal(cdpEndpoint("9222"), "http://127.0.0.1:9222");
+  assert.equal(cdpEndpoint(9222), "http://127.0.0.1:9222");
+  assert.equal(cdpEndpoint(" 9222 "), "http://127.0.0.1:9222");
+  assert.equal(cdpEndpoint("http://localhost:9333"), "http://localhost:9333");
+  assert.equal(cdpEndpoint("https://example.test:9"), "https://example.test:9");
+  assert.equal(cdpEndpoint("ws://127.0.0.1:9222/devtools/browser/abc"), "ws://127.0.0.1:9222/devtools/browser/abc");
+  assert.equal(cdpEndpoint("WSS://host/x"), "WSS://host/x");
+  assert.equal(cdpEndpoint("localhost:9222"), "http://localhost:9222");
+});
+
+test("the editor knowledge table keeps only what is read: addresses and hotkeys", () => {
+  assert.deepEqual(Object.keys(GKC).sort(), ["hotkeys", "urls"]);
+  assert.equal(GKC.hotkeys.addMenu, "e");
+  assert.equal(GKC.urls.host("abc123"), "https://www.gimkit.com/host?id=abc123");
+  assert.equal(parseMapId("https://www.gimkit.com/host?id=64ab12"), "64ab12");
+  assert.equal(parseMapId("https://www.gimkit.com/creative"), null);
+  assert.equal(parseMapId("not a url"), null);
+});
+
+test("configure.log is moved aside once it is too large, and logging goes on", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gkc-ui-log-"));
+  try {
+    const file = path.join(dir, "configure.log");
+    assert.equal(rotateLogIfLarge(file, 10), false, "no log yet");
+    fs.writeFileSync(file, "short");
+    assert.equal(rotateLogIfLarge(file, 10), false, "small log stays");
+    assert.equal(fs.readFileSync(file, "utf8"), "short");
+    fs.writeFileSync(file, "a much longer log than ten bytes");
+    assert.equal(rotateLogIfLarge(file, 10), true);
+    assert.ok(!fs.existsSync(file), "the big log is gone from its place");
+    assert.equal(fs.readFileSync(path.join(dir, "configure.prev.log"), "utf8"), "a much longer log than ten bytes");
+    // A second rotation replaces the kept copy instead of failing.
+    fs.writeFileSync(file, "another log that is also too long");
+    assert.equal(rotateLogIfLarge(file, 10), true);
+    assert.equal(fs.readFileSync(path.join(dir, "configure.prev.log"), "utf8"), "another log that is also too long");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ device types and plans
+group("ui: device types and the click recipe");
+
+test("device type normalization", () => {
+  assert.equal(normalizeDeviceType("trigger"), "Trigger");
+  assert.equal(normalizeDeviceType("item granter"), "Item Granter");
+  assert.equal(normalizeDeviceType("Zone"), "Zone");
+  assert.equal(normalizeDeviceType("mystery thing"), "Mystery Thing");
+  assert.equal(normalizeDeviceType("ko manager"), "Knockout Manager");
+  assert.equal(normalizeDeviceType("end game widget"), "End of Game Widget");
+  assert.equal(normalizeDeviceType(""), null);
+  for (const t of ["Knockout Manager", "Item Spawner", "Flag", "Flag Capture Zone", "Team Switcher", "Waypoint"]) assert.equal(DEVICE_TYPES[t.toLowerCase()], t, t);
+});
+
+test("describeAction expands place into the primitive click recipe", () => {
+  const steps = describeAction({ kind: "place", deviceType: "Trigger", x: 400, y: 300 });
+  assert.ok(steps.some((s) => /Press E/.test(s)));
+  assert.ok(steps.some((s) => /Devices/.test(s)));
+  assert.ok(steps.some((s) => /\(400, 300\)/.test(s)));
+});
+
+test("the place recipe lists the options it will set, however they were written", () => {
+  const withBody = describeAction({ kind: "place", deviceType: "Trigger", x: 1, y: 2, options: { "Trigger Delay": 2 } });
+  assert.ok(withBody.some((s) => s.includes('Option "Trigger Delay" → 2')), withBody.join("\n"));
+  const trigger = describeAction({ kind: "trigger", name: "T", channel: "go", x: 1, y: 2, options: [{ key: "delay", label: "delay", display: "Trigger Delay", value: 2 }] });
+  assert.ok(trigger.some((s) => s.includes('Option "Trigger Delay" → 2')), trigger.join("\n"));
+  assert.deepEqual(describeAction({ kind: "wire", from: "A", to: "B" }), ["(wire is only available with the direct driver)"]);
+});
+
+test("optionList reads both ways options are written", () => {
+  assert.deepEqual(optionList(undefined), []);
+  assert.deepEqual(optionList({ "Trigger Delay": 2, Scope: "team" }), [
+    { label: "Trigger Delay", key: "Trigger Delay", value: 2 },
+    { label: "Scope", key: "Scope", value: "team" },
+  ]);
+  assert.deepEqual(optionList([{ key: "delay", option: "triggerDelay", label: "delay", display: "Trigger Delay", kind: "number", value: 2 }]), [
+    { label: "Trigger Delay", labelPattern: "delay", key: "delay", value: 2 },
+  ]);
+  // The parser hangs the raw text on the object as a hidden `raw`: it is not an option.
+  const parsed = parseScript('place trigger "T" at r0c0 {\n  Trigger Delay = 2\n}')[0];
+  assert.deepEqual(optionList(parsed.options).map((o) => [o.label, o.value]), [["Trigger Delay", 2]]);
+});
+
+// ------------------------------------------------------------------ which driver
+group("ui: what the click driver can do, and what it sends to the direct driver");
+
+test("wire, unwire and remove are direct-only, with a message that says what to run", async () => {
+  for (const kind of ["wire", "unwire", "remove"]) {
+    assert.ok(DIRECT_ONLY.has(kind), kind);
+    const r = await executeAction(null, { kind, from: "A", to: "B", name: "A" });
+    assert.equal(r.ok, false);
+    assert.ok(r.detail.includes(`"${kind}" needs the direct driver — run without --ui`), r.detail);
+  }
+});
+
+test("no command is both clickable and direct-only", () => {
+  for (const kind of UI_KINDS) assert.ok(!DIRECT_ONLY.has(kind), kind);
+  for (const kind of ["prepare", "place", "property", "button", "trigger", "text", "option", "blocks", "read", "click", "press", "wait", "screenshot", "note"]) {
+    assert.ok(UI_KINDS.includes(kind), kind);
+  }
+});
+
+test("every command the script language can produce is done by clicks or refused with the direct-driver hint", () => {
+  const script = [
+    "layout origin 100,120 gap 95,68",
+    "prepare",
+    'place trigger "T" at r0c0',
+    'place lifecycle "Start" at r0c1 {\n  Event = Game Starts\n}',
+    "place property score at r1c0",
+    "property score = 3",
+    'property title = "hi" type Text scope player at r1c1',
+    'button "Go" transmits go message "Press" at r2c0',
+    'trigger "T" receives go hidden delay 2',
+    'text "Hello" size 32 at r3c0',
+    'option "T" "Trigger Delay" = 2',
+    'options "T" { Trigger Delay = 2; Max Triggers = 1 }',
+    'option map "Game Clock" = "Count Up"',
+    'blocks "T" { property score = 1 }',
+    'blocks "Hello" on show { text = "x" }',
+    'blocks "T" when triggered append { property score = 2 }',
+    'wire "Go" -> "T"',
+    'unwire "Go" -> "T"',
+    'remove "T"',
+    'read "score"',
+    "wait 500",
+    "click 100,200",
+    "press e",
+    "screenshot shot",
+    "note hello",
+  ].join("\n");
+  const kinds = new Set();
+  for (const a of parseScript(script)) {
+    kinds.add(a.kind);
+    if (a.kind === "layout") continue; // the runner applies the layout itself
+    const isMapOption = a.kind === "option" && a.name === "map";
+    const problem = uiSupport(isMapOption ? a : { ...a, x: 400, y: 300 });
+    if (UI_KINDS.includes(a.kind) && !isMapOption) assert.equal(problem, null, `${a.kind}: ${problem}`);
+    else assert.match(problem, /needs the direct driver — run without --ui/, a.kind);
+  }
+  for (const kind of ["place", "property", "button", "trigger", "text", "option", "blocks", "wire", "unwire", "remove", "read", "wait", "click", "press", "screenshot", "note", "prepare"]) {
+    assert.ok(kinds.has(kind), `the script above should produce a "${kind}" action`);
+  }
+});
+
+test("map options, map positions and a missing position are explained, not attempted", async () => {
+  const map = uiSupport({ kind: "option", name: "map", label: "Game Clock", value: "Count Up" });
+  assert.match(map, /map options needs the direct driver — run without --ui/);
+  assert.equal(uiSupport({ kind: "option", name: "map", label: "x", value: 1, x: 400, y: 300 }), null, "a device that happens to be called map, with a position");
+
+  const world = uiSupport({ kind: "place", deviceType: "Trigger", x: 16000, y: 16000, world: true });
+  assert.match(world, /"at world X,Y" needs the direct driver/);
+  assert.match(world, /at r#c# or at x,y/);
+
+  const lost = uiSupport({ kind: "trigger", name: "T", channel: "go" });
+  assert.match(lost, /trigger "T" has no screen position/);
+  assert.match(lost, /add "at r#c#" or "at x,y"/);
+  assert.doesNotMatch(lost, /needs the direct driver/, "a position fixes it: this is not a direct-only command");
+
+  const r = await executeAction(null, { kind: "option", name: "Map Options", label: "Game Clock", value: "Count Up" });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /needs the direct driver/);
+
+  const unknown = await executeAction(null, { kind: "teleport" });
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.detail, /"teleport" is not a command the click driver knows — it can do: prepare, place/);
+
+  assert.deepEqual(await executeAction(null, { kind: "note", text: "x" }), { ok: true });
+  assert.equal(uiSupport({ kind: "wait", ms: 5 }), null);
+  assert.equal(uiSupport({ kind: "click", x: 1, y: 2 }), null);
+});
+
+test('a Trigger\'s `blocks … on <channel>` opens its "When triggered" code, with a warning', () => {
+  const onGo = { kind: "blocks", name: "T", deviceType: "Trigger", event: { kind: "channel", channel: "go" } };
+  const r = uiBlockEvent(onGo);
+  assert.deepEqual(r.event, { kind: "triggered" });
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], /make sure "T" receives channel "go"/);
+  // A Text runs block code per channel; an unknown device is taken as written.
+  assert.deepEqual(uiBlockEvent({ ...onGo, deviceType: "Text" }), { event: onGo.event, warnings: [] });
+  assert.deepEqual(uiBlockEvent({ ...onGo, deviceType: undefined }), { event: onGo.event, warnings: [] });
+  assert.deepEqual(uiBlockEvent({ kind: "blocks", name: "T", deviceType: "Trigger" }), { event: null, warnings: [] });
+  assert.deepEqual(uiBlockEvent({ kind: "blocks", deviceType: "Trigger", event: { kind: "triggered" } }), { event: { kind: "triggered" }, warnings: [] });
+  const plan = describeAction({ ...onGo, x: 1, y: 2, program: "property score = 1" });
+  assert.ok(plan.some((s) => s.includes('"When triggered"')), plan.join("\n"));
+});
+
+test("an option that is not in the panel says so, with the labels that are", () => {
+  const text = optionProblem({ reason: "label-not-found", labels: ["Trigger Delay", "Visible In-Game"] }, "Dealy");
+  assert.match(text, /^label-not-found: /, "the runner looks for this code to know a retry is pointless");
+  assert.match(text, /no option called "Dealy"/);
+  assert.match(text, /labels seen: Trigger Delay \| Visible In-Game/);
+  assert.match(text, /run without --ui/);
+  assert.equal(optionProblem({ reason: "open-failed:no-panel" }, "X"), "open-failed:no-panel");
+});
+
+// ------------------------------------------------------------------ picking a search result
+group("ui: which add-device search result is clicked");
+
+test("the result named exactly like the device wins over one that only starts with it", () => {
+  const flag = { text: "flag", left: 900, area: 4000 };
+  const zone = { text: "flag capture zone", left: 1100, area: 9000 };
+  assert.equal(chooseDeviceResult([flag, zone], "Flag"), 0, "Flag Capture Zone is further right and larger, and still loses");
+  assert.equal(chooseDeviceResult([zone, flag], "flag"), 1);
+  assert.equal(chooseDeviceResult([zone, flag], "  FLAG "), 1);
+  assert.equal(chooseDeviceResult([zone, flag], "flag capture zone"), 0);
+});
+
+test("a result card is found whatever the length of its description (seen live: Item Granter could not be picked)", () => {
+  // In Gimkit's panel a result is a heading with the name and a line that describes the device.
+  assert.equal(isDeviceResult("Item Granter", "item granter"), true, "the heading itself");
+  assert.equal(isDeviceResult("Item Granter Grant/remove items from a player's inventory", "item granter"), true, "the card: name + description, 56 letters");
+  assert.equal(isDeviceResult("Button Run actions when interacted with", "Button"), true);
+  assert.equal(isDeviceResult("  Item   Granter ", "Item Granter"), true, "spaces and capitals do not matter");
+  assert.equal(isDeviceResult("Grant a player health & shield", "item granter"), false);
+  assert.equal(isDeviceResult("", "item granter"), false);
+  assert.equal(isDeviceResult("Item Granter " + "x".repeat(200), "item granter"), false, "a whole panel that happens to start with the name is not a result");
+});
+
+test("among equals: right-most, then largest; a prefix is used only when nothing is exact", () => {
+  const a = { text: "ball", left: 800, area: 100 };
+  const b = { text: "ball", left: 900, area: 50 };
+  const c = { text: "ball", left: 900, area: 80 };
+  assert.equal(chooseDeviceResult([a, b, c], "ball"), 2);
+  assert.equal(chooseDeviceResult([c, b, a], "ball"), 0);
+  assert.equal(chooseDeviceResult([b, { ...b }], "ball"), 0, "a full tie keeps the first");
+  assert.equal(chooseDeviceResult([{ text: "ball capture zone", left: 1, area: 1 }], "ball"), 0, "prefix only: still clicked (and logged by the caller)");
+  assert.equal(chooseDeviceResult([], "ball"), -1);
+});
+
+test("the picker works when rebuilt from its source, as it is inside the page", () => {
+  const inPage = new Function(`return (${chooseDeviceResult.toString()});`)();
+  assert.equal(inPage([{ text: "flag capture zone", left: 5, area: 5 }, { text: "flag", left: 1, area: 1 }], "Flag"), 1);
+});
+
+// ------------------------------------------------------------------ comparing values
+group("ui: what counts as the wanted value");
+
+test("optionValueMatches: yes/no words, numbers, words without capitals (ported)", () => {
+  assert.ok(optionValueMatches(false, "No") && optionValueMatches(true, "Yes") && optionValueMatches(2, "2") && optionValueMatches("Go", "go"));
+  assert.ok(!optionValueMatches(false, "Yes") && !optionValueMatches(3, "2"));
+  assert.ok(optionValueMatches(true, "true") && optionValueMatches(false, "0") && optionValueMatches(true, "Enabled") && optionValueMatches(false, "Hidden"));
+  assert.ok(optionValueMatches(2, " 2.0 ") && optionValueMatches(-80, "-80"));
+});
+
+test("an empty box is not the number 0 (and not a yes or a no)", () => {
+  assert.equal(optionValueMatches(0, ""), false);
+  assert.equal(optionValueMatches(0, null), false);
+  assert.equal(optionValueMatches(0, "0"), true);
+  assert.equal(optionValueMatches(false, ""), false);
+  assert.equal(optionValueMatches(true, ""), false);
+  assert.equal(optionValueMatches("", ""), true, "clearing a text box is a real wish");
+});
+
+test("optionShows: choices ignore capitals, typed text does not", () => {
+  assert.equal(optionShows("Count Up", "count up", "select"), true);
+  assert.equal(optionShows("red", "Red", "radio"), true);
+  assert.equal(optionShows("Go", "go", "input"), false, "Go and go are two channels");
+  assert.equal(optionShows("Go", "go", "autocomplete"), false);
+  assert.equal(optionShows("Go", "go", "textarea"), false);
+  assert.equal(optionShows("Go", " Go ", "autocomplete"), true);
+  assert.equal(optionShows("Go", "go"), false, "an unknown control is treated as typed text");
+  assert.equal(optionShows("", "", "input"), true);
+  assert.equal(optionShows("", "x", "input"), false);
+});
+
+test("optionShows: numbers compare as numbers everywhere, and never match an empty box", () => {
+  for (const kind of ["input", "autocomplete", "select", "textarea"]) {
+    assert.equal(optionShows(2, "2", kind), true, kind);
+    assert.equal(optionShows(2, "2.0", kind), true, kind);
+    assert.equal(optionShows(2, "3", kind), false, kind);
+    assert.equal(optionShows(0, "", kind), false, kind);
+  }
+});
+
+test("optionShows: a switch reads true/false and takes yes/no, on/off, 1/0", () => {
+  for (const kind of ["switch", "checkbox"]) {
+    assert.equal(optionShows(true, "true", kind), true);
+    assert.equal(optionShows(true, "false", kind), false);
+    assert.equal(optionShows(false, "false", kind), true);
+    assert.equal(optionShows("Yes", "true", kind), true, "the switch was turned on for Yes, so reading true is a match");
+    assert.equal(optionShows("off", "false", kind), true);
+    assert.equal(optionShows("on", "false", kind), false);
+    assert.equal(optionShows(1, "true", kind), true);
+    assert.equal(optionShows(0, "true", kind), false);
+  }
+  assert.equal(optionShows("Yes", "true", "select"), false, "a dropdown must show the word itself");
+  assert.equal(optionShows(true, "Yes", "select"), true);
+});
+
+test("sameName: the whole name, capitals included", () => {
+  assert.equal(sameName("score", "score"), true);
+  assert.equal(sameName("score", " score "), true);
+  assert.equal(sameName("Score", "score"), false);
+  assert.equal(sameName("score", "score2"), false);
+  assert.equal(sameName("t-show", "show"), false);
+  assert.equal(sameName("score", ""), false);
+  assert.equal(sameName("score", null), false);
+  assert.equal(sameName("", ""), true);
+});
+
+// ------------------------------------------------------------------ property rules
+group("ui: was the Property saved as asked");
+
+const wantScore = { name: "score", type: "Number", value: 3, scope: "global" };
+const shownScore = { ok: true, name: "score", type: "Number", value: "3", scope: "global" };
+
+test("a reopened panel that shows everything as asked passes", () => {
+  const v = propertyVerdict(wantScore, shownScore);
+  assert.equal(v.ok, true);
+  assert.equal(v.reopened, true);
+  assert.equal(v.detail, "name=true val=true type=true scope=true");
+  assert.equal(propertyVerdict({ ...wantScore, value: -80 }, { ...shownScore, value: "-80.0" }).ok, true);
+  assert.equal(propertyVerdict({ name: "flag", type: "True/False", value: false, scope: "player" }, { ok: true, name: "flag", type: "True/False", value: "False", scope: "Player" }).ok, true);
+  assert.equal(propertyVerdict({ name: "title", type: "Text", value: "hi", scope: "global" }, { ok: true, name: "title", type: "Text", value: "hi", scope: "global" }).ok, true);
+});
+
+test("a reopen that failed is a failure, whatever was typed before", () => {
+  for (const read of [null, undefined, { ok: false }]) {
+    const v = propertyVerdict(wantScore, read);
+    assert.equal(v.ok, false);
+    assert.equal(v.reopened, false);
+    assert.match(v.detail, /^verify-reopen-failed: /);
+    assert.match(v.detail, /could not be opened again/);
+  }
+});
+
+test("the name must match with capitals; each wrong part is named in words", () => {
+  const caps = propertyVerdict(wantScore, { ...shownScore, name: "Score" });
+  assert.equal(caps.ok, false);
+  assert.equal(caps.nameOk, false);
+  assert.match(caps.detail, /^name=false val=true type=true scope=true — after reopening, the name is "Score" \(wanted "score"\)$/);
+
+  const lost = propertyVerdict(wantScore, { ...shownScore, name: "" });
+  assert.match(lost.detail, /the name is "" \(wanted "score"\)/);
+
+  const many = propertyVerdict(wantScore, { ok: true, name: "score", type: "Text", value: "", scope: "player" });
+  assert.equal(many.ok, false);
+  assert.match(many.detail, /the type is "Text" \(wanted Number\)/);
+  assert.match(many.detail, /the default is "" \(wanted 3\)/);
+  assert.match(many.detail, /the scope is "player" \(wanted global\)/);
+
+  assert.equal(propertyVerdict({ ...wantScore, type: "Text", value: "Hi" }, { ...shownScore, type: "Text", value: "hi" }).ok, false, "a Text default is compared exactly");
+});
+
+test("a Number or Text property that already shows everything is left alone", () => {
+  assert.equal(propertyAlreadySet(wantScore, shownScore), true);
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, value: "3.0" }), true);
+  assert.equal(propertyAlreadySet({ name: "title", type: "Text", value: "", scope: "team" }, { ok: true, name: "title", type: "text", value: "", scope: "Team" }), true);
+});
+
+test("anything different — or a True/False property — is written", () => {
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, name: "Score" }), false, "capitals in the name");
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, name: "" }), false);
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, value: "4" }), false);
+  assert.equal(propertyAlreadySet({ ...wantScore, value: 0 }, { ...shownScore, value: "" }), false, "an empty default is not 0");
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, type: "Text" }), false);
+  assert.equal(propertyAlreadySet(wantScore, { ...shownScore, scope: "player" }), false);
+  assert.equal(propertyAlreadySet(wantScore, { ok: false }), false);
+  assert.equal(propertyAlreadySet(wantScore, null), false);
+  const flag = { name: "flag", type: "True/False", value: false, scope: "global" };
+  assert.equal(propertyAlreadySet(flag, { ok: true, name: "flag", type: "True/False", value: "false", scope: "global" }), false, "its default is in a dropdown this read does not cover");
+});
+
+test("why a channel or a text counts as not saved", () => {
+  assert.match(channelFailure("go", null), /^channel-not-persisted: .*could not be found again/);
+  assert.match(channelFailure("go", "Go"), /^channel-not-persisted: after reopening, the channel is "Go" \(wanted "go" — capitals count\)$/);
+  assert.match(channelFailure("go", ""), /the channel is ""/);
+  assert.match(textFailure("Hi", null), /^text-not-persisted: .*could not be opened again/);
+  assert.match(textFailure("Hi", "hi"), /^text-not-persisted: after reopening, the Text shows "hi" \(wanted "Hi"\)$/);
+  assert.match(optionFailure(0, null), /^option-not-persisted: .*could not be opened again/);
+  assert.match(optionFailure("Go", "go"), /^option-not-persisted: after reopening it shows "go" \(wanted "Go"\)$/);
+});
+
+// ------------------------------------------------------------------ finding a dropdown by its heading
+group("ui: finding a Property dropdown by its heading");
+
+/** The smallest DOM the heading search needs: elements with a tag, a class, text and children. */
+function el(tag, { cls = "", text = "" } = {}, children = []) {
+  const node = { tag, cls, parentElement: null, children, ownText: text };
+  for (const c of children) c.parentElement = node;
+  const all = (n) => n.children.flatMap((c) => [c, ...all(c)]);
+  const matches = (n, sel) => (sel.startsWith(".") ? n.cls.split(" ").includes(sel.slice(1)) : n.tag === sel);
+  node.querySelectorAll = (sel) => all(node).filter((n) => matches(n, sel));
+  node.querySelector = (sel) => node.querySelectorAll(sel)[0] || null;
+  Object.defineProperty(node, "textContent", { get: () => node.ownText + node.children.map((c) => c.textContent).join("") });
+  return node;
+}
+const row = (heading, control) => el("div", { cls: "card" }, [el("h5", { text: heading }), el("div", {}, [control])]);
+const dropdown = () => el("div", { cls: "ant-select" });
+
+test("the dropdown under a heading is found wherever it sits", () => {
+  const panel = el("div", {}, [
+    row("Property Name", dropdown()),
+    row("Property Type", dropdown()),
+    row("Default Value", dropdown()),
+    row("Property Scope", dropdown()),
+    row("Broadcast value change", dropdown()),
+  ]);
+  assert.equal(selectIndexUnderHeading(panel, "^default value$"), 2);
+  assert.equal(selectIndexUnderHeading(panel, "^property scope$"), 3);
+  assert.equal(selectIndexUnderHeading(panel, "^PROPERTY NAME$"), 0, "capitals in the heading do not matter");
+  assert.equal(selectIndexUnderHeading(panel, "^no such heading$"), -1);
+});
+
+test("extra dropdowns in front do not shift the answer (counting them did)", () => {
+  const panel = el("div", {}, [
+    row("Property Name", dropdown()),
+    row("Something New", dropdown()),
+    row("Property Type", dropdown()),
+    row("Default Value", el("input")),
+    row("Property Scope", dropdown()),
+  ]);
+  assert.equal(selectIndexUnderHeading(panel, "^property scope$"), 3);
+  assert.equal(selectIndexUnderHeading(panel, "^default value$"), -1, "a Number default is a plain box, not a dropdown");
+  const inPage = new Function(`return (${selectIndexUnderHeading.toString()});`)();
+  assert.equal(inPage(panel, "^property scope$"), 3, "it also works rebuilt from its source, as Playwright sends it");
+});
+
+// ------------------------------------------------------------------ All Options / Blocks tab
+group("ui: tabs that a panel may not have");
+
+function tabPage({ reactClickHits = false, tabs = 0, clickThrows = false, blocksAt = null } = {}) {
+  const calls = { waits: [], tabClicks: 0, counts: 0, mouse: [] };
+  const tab = {
+    first: () => tab,
+    async count() {
+      calls.counts += 1;
+      return tabs;
+    },
+    async click(options) {
+      calls.tabClicks += 1;
+      calls.tabClickOptions = options;
+      if (clickThrows) throw new Error("Timeout 2000ms exceeded");
+    },
+  };
+  return {
+    calls,
+    async evaluate(fn, arg) {
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return reactClickHits;
+      if (String(fn).includes("blocks$")) return blocksAt;
+      throw unexpectedScript(fn);
+    },
+    getByRole: () => tab,
+    async waitForTimeout(ms) {
+      calls.waits.push(ms);
+    },
+    mouse: { click: async (x, y) => void calls.mouse.push([x, y]) },
+  };
+}
+
+test("no All Options tab (a Property panel): no click is attempted and nothing is waited for", async () => {
+  const page = tabPage({ tabs: 0 });
+  assert.equal(await clickAllOptionsTab(page), false);
+  assert.equal(page.calls.counts, 1, "it asked how many such tabs exist");
+  assert.equal(page.calls.tabClicks, 0, "it did not ask Playwright to click a tab that is not there (that waited 2 s)");
+  assert.deepEqual(page.calls.waits, []);
+});
+
+test("an All Options tab is clicked, then the panel gets its 400 ms to settle", async () => {
+  const byReact = tabPage({ reactClickHits: true });
+  assert.equal(await clickAllOptionsTab(byReact), true);
+  assert.equal(byReact.calls.counts, 0);
+  assert.deepEqual(byReact.calls.waits, [400]);
+
+  const byRole = tabPage({ tabs: 1 });
+  assert.equal(await clickAllOptionsTab(byRole), true);
+  assert.equal(byRole.calls.tabClicks, 1);
+  assert.deepEqual(byRole.calls.waits, [400]);
+
+  const stuck = tabPage({ tabs: 1, clickThrows: true });
+  assert.equal(await clickAllOptionsTab(stuck), false, "a click that failed is not reported as a click");
+});
+
+test("no Blocks tab: answered at once; a Blocks card is clicked with the mouse", async () => {
+  const none = tabPage({ tabs: 0 });
+  assert.equal(await openBlocksTab(none), false);
+  assert.equal(none.calls.tabClicks, 0);
+  assert.deepEqual(none.calls.waits, []);
+
+  const card = tabPage({ blocksAt: { x: 1210, y: 80, area: 900 } });
+  assert.equal(await openBlocksTab(card), true);
+  assert.deepEqual(card.calls.mouse, [[1210, 80]]);
+  assert.deepEqual(card.calls.waits, [800]);
+
+  const roleTab = tabPage({ tabs: 1 });
+  assert.equal(await openBlocksTab(roleTab), true);
+  assert.equal(roleTab.calls.tabClicks, 1);
+});
+
+// ------------------------------------------------------------------ block-code cards
+group("ui: which block code is opened for a channel");
+
+// What the live Blocks tab of a Text device showed (2026-12), plus a Trigger's only card.
+const LIVE_CARDS = ["Edit an existing block", "When receiving on channel t-show", "ellipsis", "t-show", "Create a new block", "+500 memory", "When receiving on channel...", "On wire pulse...", "When triggered..."];
+const matching = (channel) => LIVE_CARDS.filter((t) => channelCardPattern(channel).test(t));
+
+test("a channel matches its own card and nothing else", () => {
+  assert.deepEqual(matching("t-show"), ["When receiving on channel t-show", "t-show"]);
+  for (const other of ["show", "t-sho", "T-SHOW", "T-Show", "on", "channel", "e", "red", "trig", "memory", "receiving", "...", "t-show2", ""]) {
+    assert.deepEqual(matching(other), [], `"${other}" must not open another channel's card`);
+  }
+});
+
+test("the card pattern is exact about capitals and odd characters, relaxed about spacing", () => {
+  const re = channelCardPattern("  Go   Now ");
+  assert.equal(re.flags, "", "no ignore-case flag");
+  assert.ok(re.test("Go Now") && re.test("When receiving on channel Go Now"));
+  assert.ok(!re.test("go now") && !re.test("When receiving on channel go now") && !re.test("Go Now!"));
+  const odd = channelCardPattern("a.b*(c)");
+  assert.ok(odd.test("a.b*(c)") && odd.test("When receiving on channel a.b*(c)"));
+  assert.ok(!odd.test("aXb(c)") && !odd.test("a.bb(c)"));
+});
+
+test("a pattern keeps its own flags inside the page (they used to be forced to ignore-case)", () => {
+  assert.equal(testFlags(channelCardPattern("go")), "");
+  assert.equal(testFlags(/^when\s/i), "i");
+  assert.equal(testFlags(/x/gi), "i", "g would make every second test fail");
+  assert.equal(testFlags("create"), "i", "plain strings stay case-insensitive");
+});
+
+test("the open editor's header says which channel it is for", () => {
+  // Live: the texts beside the editor after opening the t-show block code.
+  const open = ["Block", "When receiving on channel t-show", "t-show", "Channel Browser", "Property Browser", "30/75 pieces placed"];
+  assert.deepEqual(blockCodeHeaderVerdict(open, "t-show"), { verdict: "match", shows: "t-show" });
+  assert.deepEqual(blockCodeHeaderVerdict(open, "show"), { verdict: "other", shows: "t-show" });
+  assert.deepEqual(blockCodeHeaderVerdict(open, "T-Show"), { verdict: "other", shows: "t-show" });
+  assert.deepEqual(blockCodeHeaderVerdict(open, "channel"), { verdict: "other", shows: "t-show" }, '"Channel Browser" is not a header');
+  assert.deepEqual(blockCodeHeaderVerdict(["Block", "Channel Browser", "0/75 pieces placed"], "go"), { verdict: "unknown", shows: null });
+  assert.deepEqual(blockCodeHeaderVerdict(["When receiving on channel...", "When triggered..."], "go"), { verdict: "unknown", shows: null }, "the create card is not a header");
+  assert.deepEqual(blockCodeHeaderVerdict([], "go"), { verdict: "unknown", shows: null });
+  assert.deepEqual(blockCodeHeaderVerdict(null, "go"), { verdict: "unknown", shows: null });
+  assert.deepEqual(blockCodeHeaderVerdict(["When receiving on channel a", "When receiving on channel  go "], " go"), { verdict: "match", shows: "go" });
+});
+
+/**
+ * A fake Blocks tab: `existing` lists the device's block codes ({ channel } or { label }),
+ * `create` the "Create a new block" cards. Clicking a card opens the editor for it; a new
+ * channel block code opens once the channel has been typed and committed. `opens(card)`
+ * can lie about which block code a click opens (to play a click that landed wrong).
+ */
+function blocksTabPage({ existing = [], create = ["When receiving on channel...", "On wire pulse..."], editor = null, opens = (card) => card, committedAs = (typed) => typed } = {}) {
+  const s = { editor, clicked: [], typed: "", creating: null, keys: [], clock: null };
+  const targets = new Map();
+  let nextX = 1000;
+  const titleOf = (card) => (card.channel !== undefined ? `When receiving on channel ${card.channel}` : card.label);
+  const target = (effect) => {
+    nextX += 1;
+    targets.set(`${nextX},500`, effect);
+    return { x: nextX, y: 500 };
+  };
+  const sidebar = () => {
+    if (s.editor) return ["Block", ...(s.editor.silent ? [] : [titleOf(s.editor), ...(s.editor.channel !== undefined ? [s.editor.channel] : [])]), "Channel Browser", "Property Browser", "0/75 pieces placed"];
+    return ["Edit an existing block", ...existing.flatMap((c) => [titleOf(c), "ellipsis", ...(c.channel !== undefined ? [c.channel] : [])]), "Create a new block", "+500 memory", ...create];
+  };
+  const cardEntries = (section) => {
+    if (section === "existing") {
+      return existing.flatMap((card) => [
+        { t: titleOf(card), area: 3000, effect: () => (s.editor = opens(card)) },
+        { t: "ellipsis", area: 200, effect: () => {} },
+        ...(card.channel !== undefined ? [{ t: card.channel, area: 500, effect: () => (s.editor = opens(card)) }] : []),
+      ]);
+    }
+    return create.map((label) => ({
+      t: label,
+      area: 3000,
+      effect: () => {
+        if (/channel/i.test(label)) s.creating = label;
+        else s.editor = { label: label.replace(/\.+$/, "") };
+      },
+    }));
+  };
+  const blockly = { Blocks: {}, getMainWorkspace: () => (s.editor ? { getAllBlocks: () => [] } : null) };
+  const page = {
+    state: s,
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "shim" in arg) return runAsPageScript(fn, arg, { window: { Blockly: blockly }, document: { querySelector: () => null, querySelectorAll: () => [] } });
+      if (arg && typeof arg === "object" && "section" in arg) {
+        if (s.editor) return null; // the card list is not shown while the editor is open
+        const re = new RegExp(arg.src, arg.flags);
+        const hits = cardEntries(arg.section).filter((e) => re.test(e.t));
+        if (!hits.length) return null;
+        const best = hits.reduce((a, b) => (b.area < a.area ? b : a));
+        s.clicked.push(`${arg.section}:${best.t}`);
+        return { ...target(best.effect), area: best.area, t: best.t };
+      }
+      if (arg && typeof arg === "object" && "left" in arg && "src" in arg) {
+        const re = new RegExp(arg.src, arg.flags);
+        const t = sidebar().find((x) => re.test(x));
+        if (!t) return null;
+        s.clicked.push(`sidebar:${t}`);
+        return { ...target(() => {}), area: 1, t };
+      }
+      if (src.includes("out.length >= 80")) return sidebar();
+      if (src.includes("isField")) return s.creating ? { x: 1300, y: 400, above: target(() => (s.editor = { channel: committedAs(s.typed) })) } : null;
+      if (src.includes(".ant-dropdown")) return [];
+      throw unexpectedScript(fn);
+    },
+    mouse: {
+      async click(x, y) {
+        const effect = targets.get(`${x},${y}`);
+        if (effect) effect();
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key === "Escape") s.editor = null;
+        if (key === "Delete") s.typed = "";
+      },
+      async type(text) {
+        s.typed += text;
+      },
+    },
+    async waitForTimeout(ms) {
+      if (s.clock) s.clock.now += ms;
+    },
+  };
+  return page;
+}
+const onChannel = (channel) => ({ kind: "channel", channel });
+const openFor = (page, event) => withFakeClock((clock) => ((page.state.clock = clock), ensureBlockWorkspace(page, { event })));
+
+test("the existing block code of exactly this channel is opened", async () => {
+  const page = blocksTabPage({ existing: [{ channel: "t-show" }, { channel: "show" }, { channel: "show-all" }] });
+  const r = await openFor(page, onChannel("show"));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.method, /^existing-card:/);
+  assert.deepEqual(page.state.editor, { channel: "show" }, "not t-show, which only contains the name");
+  assert.deepEqual(page.state.clicked, ["existing:show"]);
+});
+
+test("a channel that only looks like an existing one gets its own new block code", async () => {
+  for (const [have, want] of [["t-show", "show"], ["Go", "go"], ["go", "Go"], ["score-up", "score"]]) {
+    const page = blocksTabPage({ existing: [{ channel: have }] });
+    const r = await openFor(page, onChannel(want));
+    assert.equal(r.ok, true, `${have} / ${want}: ${JSON.stringify(r)}`);
+    assert.match(r.method, /^created-card:When receiving on channel\.\.\.$/);
+    assert.deepEqual(page.state.editor, { channel: want });
+    assert.ok(!page.state.clicked.some((c) => c.startsWith("existing:")), `the "${have}" card was not touched: ${page.state.clicked}`);
+  }
+});
+
+test("a click that opened another channel's block code is closed and refused", async () => {
+  const page = blocksTabPage({ existing: [{ channel: "go" }], opens: () => ({ channel: "stop" }) });
+  const r = await openFor(page, onChannel("go"));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "wrong-block-code");
+  assert.equal(r.shows, "stop");
+  assert.ok(page.state.keys.includes("Escape"), "the wrong editor was closed");
+  assert.equal(page.state.editor, null);
+});
+
+test("a new block code whose channel Gimkit changed while typing is refused too", async () => {
+  // Typing "t-c" while "t-click" exists: Enter/Tab would commit the suggestion.
+  const page = blocksTabPage({ committedAs: () => "t-click" });
+  const r = await openFor(page, onChannel("t-c"));
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "wrong-block-code");
+  assert.equal(r.shows, "t-click");
+});
+
+test("an editor that is already open is used only when it is for this channel", async () => {
+  const right = blocksTabPage({ editor: { channel: "go" } });
+  const ok = await openFor(right, onChannel("go"));
+  assert.deepEqual([ok.ok, ok.method], [true, "already-open"]);
+  assert.deepEqual(right.state.clicked, [], "nothing is clicked by channel name");
+
+  // A channel called "channel": the old code clicked the "Channel Browser" button here.
+  const wrong = blocksTabPage({ editor: { channel: "other" } });
+  const no = await openFor(wrong, onChannel("channel"));
+  assert.deepEqual([no.ok, no.reason, no.shows], [false, "wrong-block-code", "other"]);
+  assert.deepEqual(wrong.state.clicked, []);
+  assert.deepEqual(wrong.state.keys, ["Escape"]);
+});
+
+test("an open editor with no readable header is accepted (nothing says it is wrong)", async () => {
+  const page = blocksTabPage({ editor: { channel: "go", silent: true } });
+  const t0 = Date.now();
+  const r = await openFor(page, onChannel("go"));
+  assert.deepEqual([r.ok, r.method], [true, "already-open"]);
+  assert.ok(Date.now() - t0 < 900, "the 1 s of looking again passes on the fake clock, not for real");
+});
+
+test('"when triggered" opens the Trigger\'s own block code, or creates it', async () => {
+  const has = blocksTabPage({ existing: [{ label: "When triggered..." }], create: ["When triggered..."] });
+  const a = await openFor(has, { kind: "triggered" });
+  assert.equal(a.ok, true);
+  assert.deepEqual(has.state.clicked, ["existing:When triggered..."]);
+
+  const fresh = blocksTabPage({ existing: [], create: ["When triggered..."] });
+  const b = await openFor(fresh, { kind: "triggered" });
+  assert.equal(b.ok, true);
+  assert.match(b.method, /^created-card:When triggered\.\.\.$/);
+
+  // A channel named like part of that card ("trig") never opens it.
+  const trig = blocksTabPage({ existing: [{ label: "When triggered..." }], create: ["When triggered..."] });
+  const c = await openFor(trig, onChannel("trig"));
+  assert.equal(c.ok, false);
+  assert.ok(!trig.state.clicked.some((x) => x.includes("When triggered")), String(trig.state.clicked));
+});
+
+// ------------------------------------------------------------------ the JSON block loader
+group("ui: loading compiled block JSON into a workspace (fake Blockly)");
+
+/**
+ * A small fake of a Blockly workspace. `defs` says what each block type is:
+ *   { kind: "statement" | "value" | "hat", fields: [...], inputs: [...], extra(block, state), spawns }
+ * `extra` makes the type accept extra state; `spawns` makes creating it also create a
+ * stray block of another type (as a shadow block would).
+ */
+function fakeWorkspace(defs) {
+  let nextId = 1;
+  class Connection {
+    constructor(block) {
+      this.block = block;
+      this.target = null;
+    }
+    connect(other) {
+      if (this.block.refusesChildren) return;
+      this.disconnect();
+      other.disconnect();
+      this.target = other;
+      other.target = this;
+    }
+    disconnect() {
+      if (!this.target) return;
+      this.target.target = null;
+      this.target = null;
+    }
+    targetBlock() {
+      return this.target ? this.target.block : null;
+    }
+  }
+  class Block {
+    constructor(ws, type, def) {
+      this.workspace = ws;
+      this.type = type;
+      this.id = `b${nextId++}`;
+      this.disposed = false;
+      this.moved = null;
+      this.extra = null;
+      this.refusesChildren = !!def.refusesChildren;
+      this.fields = new Map((def.fields || []).map((name) => [name, { value: undefined, setValue(v) { this.value = v; }, getValue() { return this.value; } }]));
+      this.inputs = new Map();
+      for (const name of def.inputs || []) this.addInput(name);
+      const kind = def.kind || "statement";
+      this.outputConnection = kind === "value" ? new Connection(this) : null;
+      this.previousConnection = kind === "statement" ? new Connection(this) : null;
+      this.nextConnection = kind === "statement" || kind === "hat" ? new Connection(this) : null;
+      if (def.extra) {
+        this.loadExtraState = (state) => {
+          this.extra = state;
+          def.extra(this, state);
+        };
+      }
+    }
+    addInput(name) {
+      this.inputs.set(name, { name, connection: new Connection(this) });
+    }
+    getField(name) {
+      return this.fields.get(name) || null;
+    }
+    getInput(name) {
+      return this.inputs.get(name) || null;
+    }
+    getNextBlock() {
+      return this.nextConnection ? this.nextConnection.targetBlock() : null;
+    }
+    getParent() {
+      for (const c of [this.outputConnection, this.previousConnection]) if (c && c.target) return c.target.block;
+      return null;
+    }
+    initSvg() {}
+    render() {}
+    moveBy(x, y) {
+      this.moved = [x, y];
+    }
+    /** Like Blockly's dispose(false): the block goes with everything plugged into and under it. */
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      for (const c of [this.outputConnection, this.previousConnection]) if (c) c.disconnect();
+      for (const input of this.inputs.values()) if (input.connection.targetBlock()) input.connection.targetBlock().dispose(false);
+      if (this.getNextBlock()) this.getNextBlock().dispose(false);
+      this.workspace.blocks.delete(this);
+    }
+  }
+  const ws = {
+    blocks: new Set(),
+    vars: new Map(),
+    newBlock(type) {
+      const def = defs[type];
+      if (!def) throw new Error(`unknown block type ${type}`);
+      const b = new Block(ws, type, def);
+      ws.blocks.add(b);
+      if (def.spawns) ws.newBlock(def.spawns);
+      return b;
+    },
+    getTopBlocks: () => [...ws.blocks].filter((b) => !b.getParent()),
+    getAllBlocks: () => [...ws.blocks],
+    getVariable: (name) => ws.vars.get(name) || null,
+    createVariable(name, type, id) {
+      const model = { name, getId: () => id };
+      ws.vars.set(name, model);
+      return model;
+    },
+  };
+  return ws;
+}
+
+const loadWorkspace = new Function(`return (${LOAD_WORKSPACE_SOURCE});`)();
+const load = (ws, blocks, { clear = true, cap = 75, variables = [] } = {}) => loadWorkspace(null, ws, { workspace: { blocks: { blocks }, variables }, clear, cap });
+
+/** What the fake workspace holds under `block`, in the shape of the JSON it was built from. */
+function dump(block) {
+  if (!block) return null;
+  const out = { type: block.type };
+  const fields = [...block.fields].filter(([, f]) => f.value !== undefined).map(([name, f]) => [name, f.value]);
+  if (fields.length) out.fields = Object.fromEntries(fields);
+  const inputs = [...block.inputs].filter(([, i]) => i.connection.targetBlock()).map(([name, i]) => [name, dump(i.connection.targetBlock())]);
+  if (inputs.length) out.inputs = Object.fromEntries(inputs);
+  if (block.getNextBlock()) out.next = dump(block.getNextBlock());
+  return out;
+}
+/** The same shape, straight from the JSON (a variable field {id} becomes that id). */
+function expected(state) {
+  const out = { type: state.type };
+  const fields = Object.entries(state.fields || {}).map(([name, v]) => [name, v && typeof v === "object" && v.id ? v.id : v]);
+  if (fields.length) out.fields = Object.fromEntries(fields);
+  const inputs = Object.entries(state.inputs || {}).filter(([, i]) => i.block).map(([name, i]) => [name, expected(i.block)]);
+  if (inputs.length) out.inputs = Object.fromEntries(inputs);
+  if (state.next && state.next.block) out.next = expected(state.next.block);
+  return out;
+}
+
+const DEFS = {
+  on_channel: { kind: "hat" },
+  set_prop: { inputs: ["NAME", "VALUE"] },
+  say: { inputs: ["TEXT"] },
+  if_else: { inputs: ["IF0", "DO0"], extra: (block, state) => state.hasElse && block.addInput("ELSE") },
+  plain: {},
+  var_set: { fields: ["VAR"], inputs: ["VALUE"] },
+  var_get: { kind: "value", fields: ["VAR"] },
+  num: { kind: "value", fields: ["NUM"] },
+  text: { kind: "value", fields: ["TEXT"] },
+  with_shadow: { spawns: "num" },
+  slippery: { inputs: ["VALUE"], refusesChildren: true },
+};
+const num = (n) => ({ type: "num", fields: { NUM: n } });
+const text = (t) => ({ type: "text", fields: { TEXT: t } });
+const setProp = (name, value, next) => ({ type: "set_prop", inputs: { NAME: { block: text(name) }, VALUE: { block: value } }, ...(next ? { next: { block: next } } : {}) });
+const say = (t, next) => ({ type: "say", inputs: { TEXT: { block: text(t) } }, ...(next ? { next: { block: next } } : {}) });
+
+test("a program is built block for block: fields, plugged-in values, the chain, extra state", () => {
+  const ws = fakeWorkspace(DEFS);
+  const program = {
+    ...setProp("score", num(1)),
+    x: 40,
+    y: 60,
+    next: {
+      block: {
+        type: "if_else",
+        extraState: { hasElse: true },
+        inputs: { IF0: { block: num(1) }, DO0: { block: say("yes", say("again")) }, ELSE: { block: say("no") } },
+      },
+    },
+  };
+  const r = load(ws, [program]);
+  // set_prop + its 2 values, if_else + its condition, 2 says + 2 texts, 1 say + 1 text = 11.
+  assert.deepEqual(r, { ok: true, built: 11, expected: 11, blockCount: 11, appended: false });
+  const tops = ws.getTopBlocks();
+  assert.equal(tops.length, 1);
+  assert.deepEqual(dump(tops[0]), expected(program));
+  assert.deepEqual(tops[0].moved, [40, 60], "a new top block is put where the JSON says");
+  assert.deepEqual(tops[0].getNextBlock().extra, { hasElse: true });
+});
+
+test("clear replaces what was there; append continues under the existing chain", () => {
+  const ws = fakeWorkspace(DEFS);
+  assert.equal(load(ws, [{ type: "on_channel", next: { block: say("old") } }]).ok, true);
+  assert.equal(ws.getAllBlocks().length, 3);
+
+  const replaced = load(ws, [say("new")], { clear: true });
+  assert.deepEqual([replaced.ok, replaced.blockCount, replaced.appended], [true, 2, false]);
+  assert.deepEqual(ws.getTopBlocks().map(dump), [expected(say("new"))]);
+
+  const appended = load(ws, [setProp("score", num(2), say("after"))], { clear: false });
+  assert.deepEqual(appended, { ok: true, built: 5, expected: 5, blockCount: 7, appended: true });
+  const tops = ws.getTopBlocks();
+  assert.equal(tops.length, 1, "still one chain");
+  assert.deepEqual(dump(tops[0]), expected(say("new", setProp("score", num(2), say("after")))));
+});
+
+test("append on an empty workspace simply starts a chain", () => {
+  const ws = fakeWorkspace(DEFS);
+  const r = load(ws, [say("first")], { clear: false });
+  assert.deepEqual(r, { ok: true, built: 2, expected: 2, blockCount: 2, appended: false });
+  assert.deepEqual(ws.getTopBlocks()[0].moved, [20, 20]);
+});
+
+test("too many blocks for the cap: nothing is touched", () => {
+  const ws = fakeWorkspace(DEFS);
+  load(ws, [say("a", say("b"))]);
+  const before = ws.getTopBlocks().map(dump);
+  const over = load(ws, [say("c")], { clear: false, cap: 5 });
+  assert.deepEqual(over, { ok: false, built: 0, expected: 2, blockCount: 4, appended: false, reason: "over-block-cap:6" });
+  assert.deepEqual(ws.getTopBlocks().map(dump), before);
+  // Replacing counts only the new program.
+  assert.equal(load(ws, [say("c")], { clear: true, cap: 5 }).ok, true);
+  assert.equal(load(ws, [say("c", say("d", say("e")))], { clear: true, cap: 5 }).reason, "over-block-cap:6");
+});
+
+test("a block the editor does not know, or a field / input it does not have: nothing is left behind", () => {
+  for (const [bad, reason] of [
+    [{ type: "zap" }, /unknown block type zap/],
+    [{ type: "num", fields: { NOPE: 1 } }, /^num has no field NOPE$/],
+    [{ type: "say", inputs: { VALUE: { block: num(1) } } }, /^say has no input VALUE$/],
+    [{ type: "plain", extraState: { a: 1 } }, /^plain cannot take extra state$/],
+    [{ type: "plain", extraState: "<mutation/>" }, /^plain cannot take a mutation$/],
+    [{ type: "slippery", inputs: { VALUE: { block: num(1) } } }, /^num did not stay in slippery\.VALUE$/],
+    [{ type: "on_channel", next: { block: { type: "num" } } }, /^num cannot follow on_channel$/],
+    [{ type: "num", next: { block: say("x") } }, /^say cannot follow num$/],
+  ]) {
+    const ws = fakeWorkspace(DEFS);
+    load(ws, [say("keep")]);
+    // Appended after two good statements, so there is something half-built to take back.
+    const r = load(ws, [say("one", say("two", bad))], { clear: false });
+    assert.equal(r.ok, false, JSON.stringify(bad));
+    assert.match(r.reason, reason);
+    assert.equal(r.blockCount, 2, `only the earlier program is left (${r.reason})`);
+    assert.deepEqual(ws.getTopBlocks().map(dump), [expected(say("keep"))]);
+  }
+});
+
+test("variables are created once, reused when they exist, and fields point at the workspace's id", () => {
+  const ws = fakeWorkspace(DEFS);
+  ws.createVariable("total", "", "id-already-there");
+  const program = { type: "var_set", fields: { VAR: { id: "gkcVar_n" } }, inputs: { VALUE: { block: { type: "var_get", fields: { VAR: { id: "gkcVar_total" } } } } } };
+  const r = load(ws, [program], { variables: [{ name: "n", id: "gkcVar_n" }, { name: "total", id: "gkcVar_total" }] });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual([...ws.vars.keys()], ["total", "n"]);
+  const top = ws.getTopBlocks()[0];
+  assert.equal(top.getField("VAR").getValue(), "gkcVar_n");
+  assert.equal(top.getInput("VALUE").connection.targetBlock().getField("VAR").getValue(), "id-already-there", "the existing variable keeps its own id");
+});
+
+test("no open workspace, an empty program, and a block count that does not add up", () => {
+  assert.deepEqual(loadWorkspace(null, null, { workspace: { blocks: { blocks: [say("x")] } }, clear: true, cap: 75 }), { ok: false, built: 0, expected: 0, blockCount: 0, appended: false, reason: "no-workspace" });
+
+  const ws = fakeWorkspace(DEFS);
+  load(ws, [say("old")]);
+  assert.deepEqual(load(ws, []), { ok: true, built: 0, expected: 0, blockCount: 0, appended: false }, "an empty program with clear empties the workspace");
+
+  const shadow = load(fakeWorkspace(DEFS), [{ type: "with_shadow" }]);
+  assert.equal(shadow.ok, false);
+  assert.equal(shadow.reason, "block-count-mismatch:2/1");
+});
+
+/** Block shapes worked out from the JSON itself, so a real compiled program can be loaded. */
+function defsFromWorkspace(workspace) {
+  const defs = {};
+  const see = (state, isStatement) => {
+    const def = (defs[state.type] ||= { kind: "value", fields: [], inputs: [], extra: () => {} });
+    if (isStatement || state.next) def.kind = "statement";
+    for (const name of Object.keys(state.fields || {})) if (!def.fields.includes(name)) def.fields.push(name);
+    for (const [name, input] of Object.entries(state.inputs || {})) {
+      if (!def.inputs.includes(name)) def.inputs.push(name);
+      if (input.block) see(input.block, false);
+    }
+    if (state.next && state.next.block) see(state.next.block, true);
+  };
+  for (const top of workspace.blocks.blocks) see(top, true);
+  return defs;
+}
+const PROGRAM = `set n = {score} + 1
+property score = n
+if n > 3 {
+  broadcast "win"
+} else {
+  text = "go " + n
+}`;
+const compileProgram = () => compileBlocks(parseProgram(PROGRAM, { lint: false }), { device: "Text", propTypes: new Map([["score", "Number"]]) });
+/** A page whose Blockly is the fake: page scripts run as they would in a browser. */
+const blocklyPage = (ws) => ({
+  evaluate: (fn, arg) => runAsPageScript(fn, arg, { window: { Blockly: { Blocks: {}, getMainWorkspace: () => ws } }, document: { querySelector: () => null, querySelectorAll: () => [] } }),
+});
+
+test("a really compiled program loads through the page: every block, in the compiled shape", async () => {
+  const compiled = compileProgram();
+  assert.deepEqual(compiled.errors, []);
+  const ws = fakeWorkspace(defsFromWorkspace(compiled.workspace));
+  const page = blocklyPage(ws);
+  assert.equal(await hasBlocklyWorkspace(page), true);
+  assert.equal(await countWorkspaceBlocks(page), 0);
+
+  const r = await buildProgramInWorkspace(page, compiled, { clear: true });
+  assert.equal(r.ok, true, r.reason);
+  assert.equal(r.built, compiled.pieces, "the loader built exactly the pieces the compiler counted");
+  assert.equal(r.expected, compiled.pieces);
+  assert.equal(await countWorkspaceBlocks(page), compiled.pieces);
+  assert.deepEqual(ws.getTopBlocks().map(dump), compiled.workspace.blocks.blocks.map(expected));
+
+  // Loading it again with clear leaves one copy; with append, two — in one chain.
+  assert.equal((await buildProgramInWorkspace(page, compiled, { clear: true })).blockCount, compiled.pieces);
+  const again = await buildProgramInWorkspace(page, compiled, { clear: false });
+  assert.deepEqual([again.ok, again.appended, again.blockCount], [true, true, compiled.pieces * 2]);
+  assert.equal(ws.getTopBlocks().length, 1);
+});
+
+test("the 75-piece cap and a program with errors stop before anything is built", async () => {
+  const compiled = compileProgram();
+  const ws = fakeWorkspace(defsFromWorkspace(compiled.workspace));
+  const page = blocklyPage(ws);
+  const over = await buildProgramInWorkspace(page, compiled, { cap: compiled.pieces - 1 });
+  assert.deepEqual([over.ok, over.reason, over.built], [false, `over-block-cap:${compiled.pieces}`, 0]);
+  assert.equal(ws.getAllBlocks().length, 0);
+
+  const untouchable = { evaluate: () => assert.fail("a program with errors must not reach the page") };
+  const bad = await buildProgramInWorkspace(untouchable, { errors: ["Program needs a block Gimkit does not have"], pieces: 4 });
+  assert.deepEqual(bad, { ok: false, reason: "Program needs a block Gimkit does not have", errors: ["Program needs a block Gimkit does not have"], built: 0, expected: 4 });
+});
+
+test("with no block editor open the page answers: no workspace", async () => {
+  const page = blocklyPage(null);
+  assert.equal(await hasBlocklyWorkspace(page), false);
+  assert.equal(await countWorkspaceBlocks(page), 0);
+  const r = await buildProgramInWorkspace(page, compileProgram());
+  assert.deepEqual([r.ok, r.reason], [false, "no-workspace"]);
+});
+
+// ------------------------------------------------------------------ scripted device panel
+group("ui: set, skip and re-check on a scripted device panel");
+
+/**
+ * A fake editor page with ONE device at `at`, whose panel has one box (an option, the
+ * Text's content or the channel, depending on what the driver asks for).
+ *   saved     what Gimkit has stored (a freshly opened panel shows this)
+ *   kind      the control: "input" (Tab commits), "autocomplete" (a click on its label commits), "switch"
+ *   persist   (shown, savedBefore) → what Gimkit stores when the panel closes
+ *   openPlan  per attempt to open the device: true = it opens, false = it does not (then all open)
+ *   labels    when set, the option label is "not found" and these are the labels seen
+ */
+function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null } = {}) {
+  const FIELD = { x: 1200, y: 300 };
+  const HEADER = { x: 1150, y: 280 };
+  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [] };
+  const plan = [...openPlan];
+  const close = () => {
+    if (!s.open) return;
+    s.saved = persist(s.shown, s.saved);
+    s.open = false;
+    s.editing = false;
+  };
+  const field = () => ({ ok: true, x: FIELD.x, y: FIELD.y, hx: HEADER.x, hy: HEADER.y });
+  return {
+    state: s,
+    url: () => "https://www.gimkit.com/host?id=fake",
+    async waitForTimeout() {},
+    getByRole: () => ({ first() { return this; }, count: async () => 0, click: async () => assert.fail("no role tab here") }),
+    mouse: {
+      async click(x, y) {
+        if (s.open && x === FIELD.x && y === FIELD.y) {
+          if (kind === "switch") s.shown = s.shown === "true" ? "false" : "true";
+          else s.editing = true;
+        } else if (s.open && x === HEADER.x && y === HEADER.y) s.editing = false;
+        else if (!s.open && s.allow && x === at.x && Math.abs(y - at.y) <= 8) {
+          s.open = true;
+          s.opens += 1;
+          s.shown = s.saved;
+        }
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key === "Escape") close();
+        else if (key === "Delete" && s.editing) s.shown = "";
+        else if (key === "Tab") s.editing = false;
+      },
+      async type(text) {
+        s.typed.push(text);
+        if (s.editing) s.shown += text;
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return s.open; // the "All Options" tab
+      if (arg && typeof arg === "object" && "pattern" in arg) {
+        if (!s.open) return { ok: false, reason: "no-sidebar" };
+        return labels ? { ok: false, reason: "label-not-found", labels } : { ...field(), kind, current: s.shown, label };
+      }
+      if (arg && typeof arg === "object" && "wantKind" in arg) return s.open ? { ...field(), isSelect: true, header: "When receiving on channel" } : { ok: false, reason: "no-sidebar" };
+      if (typeof arg === "number") return s.open; // "is a device panel with a box open"
+      if (src.includes("pieces placed")) return false;
+      if (src.includes("deviceDetailOpen")) return { addOpen: false, devicesOpen: false, deviceDetailOpen: s.open };
+      if (src.includes("window.innerWidth")) {
+        // Asked once per attempt to open a device.
+        s.attempts += 1;
+        s.allow = plan.length ? plan.shift() : true;
+        return { width: 1500, height: 900 };
+      }
+      if (src.includes("edit wire")) return s.open;
+      if (src.includes("data-gkc-text-field")) return s.open ? { ...field(), tag: "TEXTAREA", value: s.shown } : { ok: false, reason: "no-panel" };
+      if (src.includes("data-gkc-option-field='1'") || src.includes("data-gkc-channel-field='1'")) return s.open ? s.shown : "";
+      throw unexpectedScript(fn);
+    },
+  };
+}
+const device = (type, name = "T") => ({ type, name, configureAt: { x: 400, y: 300 }, placeAt: { x: 400, y: 300 } });
+const keepsOld = (shown, before) => before;
+
+test("option: a value that is already there is accepted from the first open — nothing typed, no reopen", async () => {
+  const page = devicePanelPage({ saved: "2" });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 });
+  assert.deepEqual(r, { ok: true, read: "2", label: "Trigger Delay", kind: "input", unchanged: true });
+  assert.equal(page.state.opens, 1);
+  assert.deepEqual(page.state.typed, []);
+});
+
+test("option: a new value is typed, then read back from a reopened device", async () => {
+  const page = devicePanelPage({ saved: "0" });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 });
+  assert.deepEqual(r, { ok: true, read: "2", label: "Trigger Delay", kind: "input" });
+  assert.equal(page.state.opens, 2, "once to write, once to check");
+  assert.deepEqual(page.state.typed, ["2"]);
+  assert.equal(page.state.saved, "2");
+});
+
+test("option: when Gimkit keeps the old value the action fails after two tries and says what it shows", async () => {
+  const page = devicePanelPage({ saved: "0", persist: keepsOld });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'option-not-persisted: after reopening it shows "0" (wanted 2)');
+  assert.equal(page.state.opens, 4);
+});
+
+test("option: a re-check that could not reopen the device is never a pass (it was, for 0 and for empty text)", async () => {
+  // The write open works, the checking reopen does not, and neither does the second try.
+  const zero = devicePanelPage({ saved: "5", openPlan: [true, false, false] });
+  const a = await setDeviceOption(zero, device("trigger"), { label: "Trigger Delay", value: 0 });
+  assert.equal(a.ok, false, "an unread value used to count as 0");
+  assert.equal(a.reason, "open-failed:no-panel");
+
+  const empty = devicePanelPage({ saved: "hello", openPlan: [true, false, false] });
+  const b = await setDeviceOption(empty, device("button"), { label: "Button Message", value: "" });
+  assert.equal(b.ok, false, 'an unread value used to count as ""');
+
+  // Both tries write, both re-checks fail: the reason says the check could not be done.
+  const blind = devicePanelPage({ saved: "5", persist: keepsOld, openPlan: [true, false, true, false] });
+  const c = await setDeviceOption(blind, device("trigger"), { label: "Trigger Delay", value: 0 });
+  assert.equal(c.ok, false);
+  assert.match(c.reason, /^option-not-persisted: the device could not be opened again/);
+});
+
+test("option: typed text must come back with the same capitals", async () => {
+  const lowered = devicePanelPage({ saved: "", kind: "autocomplete", label: "When triggered, transmit on", persist: (shown) => shown.toLowerCase() });
+  const r = await setDeviceOption(lowered, device("trigger"), { label: "When triggered, transmit on", value: "Go" });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'option-not-persisted: after reopening it shows "go" (wanted "Go")');
+
+  // "go" is there and "Go" is wanted: that is a change, not "already set".
+  const change = devicePanelPage({ saved: "go", kind: "autocomplete" });
+  const ok = await setDeviceOption(change, device("trigger"), { label: "When triggered, transmit on", value: "Go" });
+  assert.deepEqual([ok.ok, ok.read, ok.unchanged], [true, "Go", undefined]);
+  assert.deepEqual(change.state.typed, ["Go"]);
+});
+
+test('option: a switch set with the word "Yes" passes its re-check', async () => {
+  const page = devicePanelPage({ saved: "false", kind: "switch", label: "Active On Game Start" });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Active On Game Start", value: "Yes" });
+  assert.deepEqual([r.ok, r.read], [true, "true"]);
+  const already = devicePanelPage({ saved: "true", kind: "switch" });
+  assert.equal((await setDeviceOption(already, device("trigger"), { label: "x", value: true })).unchanged, true);
+});
+
+test("option: a label the panel does not have is reported once, with the labels it has", async () => {
+  const page = devicePanelPage({ labels: ["Trigger Delay", "Visible In-Game"] });
+  const r = await executeAction(page, { kind: "option", name: "T", label: "Dealy", value: 2, x: 400, y: 300 });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /^label-not-found: this device's panel shows no option called "Dealy" \(labels seen: Trigger Delay \| Visible In-Game\)/);
+  assert.equal(page.state.opens, 1, "no second try for a label that is not there");
+});
+
+test("channel: typed, committed by a click on its label, and re-read from a reopened device", async () => {
+  const page = devicePanelPage({ saved: "", kind: "autocomplete" });
+  const r = await configureTriggerChannel(page, device("trigger"), "go");
+  assert.deepEqual(r, { ok: true, channel: "go", read: "go" });
+  assert.equal(page.state.opens, 2);
+  assert.ok(!page.state.keys.includes("Tab") && !page.state.keys.includes("Enter"), "Tab / Enter would commit a suggested channel");
+});
+
+test("channel: the same channel is left alone; one that differs only in capitals is retyped", async () => {
+  const same = devicePanelPage({ saved: "go", kind: "autocomplete" });
+  assert.deepEqual(await configureButtonChannel(same, device("button"), "go"), { ok: true, channel: "go", read: "go", unchanged: true });
+  assert.equal(same.state.opens, 1);
+  assert.deepEqual(same.state.typed, []);
+
+  const caps = devicePanelPage({ saved: "Go", kind: "autocomplete" });
+  const r = await configureTriggerChannel(caps, device("trigger"), "go");
+  assert.deepEqual([r.ok, r.read, r.unchanged], [true, "go", undefined]);
+  assert.deepEqual(caps.state.typed, ["go"]);
+});
+
+test("channel: a saved channel that differs in capitals is a failure (it used to pass)", async () => {
+  const page = devicePanelPage({ saved: "", kind: "autocomplete", persist: () => "Go" });
+  const r = await configureTriggerChannel(page, device("trigger"), "go");
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'channel-not-persisted: after reopening, the channel is "Go" (wanted "go" — capitals count)');
+});
+
+test("channel: when the device cannot be opened again, nothing confirms it — a failure", async () => {
+  const page = devicePanelPage({ saved: "", kind: "autocomplete", openPlan: [true, false, false, false] });
+  const r = await configureTriggerChannel(page, device("trigger"), "go");
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /^channel-not-persisted: the device \(or its channel box\) could not be found again/);
+});
+
+test("text: the same text is left alone; new text is typed and re-read", async () => {
+  const same = devicePanelPage({ saved: "Hello" });
+  assert.deepEqual(await configureTextLabel(same, device("text", "Hello"), "Hello"), { ok: true, read: "Hello", unchanged: true });
+  assert.equal(same.state.opens, 1);
+
+  const fresh = devicePanelPage({ saved: "Text here..." });
+  assert.deepEqual(await configureTextLabel(fresh, device("text", "Hello"), "Hello"), { ok: true, read: "Hello" });
+  assert.equal(fresh.state.opens, 2);
+  assert.deepEqual(fresh.state.typed, ["Hello"]);
+});
+
+test("text: a re-check that could not reopen the Text is never a pass (it was, for empty text)", async () => {
+  const page = devicePanelPage({ saved: "Old", openPlan: [true, false, false] });
+  const r = await configureTextLabel(page, device("text", "T"), "");
+  assert.equal(r.ok, false);
+
+  const dropped = devicePanelPage({ saved: "Old", persist: keepsOld });
+  const d = await configureTextLabel(dropped, device("text", "T"), "New");
+  assert.equal(d.ok, false);
+  assert.equal(d.reason, 'text-not-persisted: after reopening, the Text shows "Old" (wanted "New")');
+
+  const blind = devicePanelPage({ saved: "Old", persist: keepsOld, openPlan: [true, false, true, false] });
+  assert.match((await configureTextLabel(blind, device("text", "T"), "New")).reason, /^text-not-persisted: the Text could not be opened again/);
+});
+
+test("place on a spot that already has a device still sets its options (a re-run used to skip them)", async () => {
+  const page = devicePanelPage({ saved: "0" });
+  const r = await executeAction(page, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
+  assert.equal(r.ok, true, r.detail);
+  assert.equal(r.detail, "already-present");
+  assert.equal(page.state.saved, "2");
+  assert.deepEqual(r.options.map((o) => [o.key, o.ok, o.read]), [["Trigger Delay", true, "2"]]);
+  assert.match(r.warnings[0], /a device is already at \(400,300\)/);
+
+  // The fake page throws on any script it does not know, so reaching here also shows that
+  // nothing tried to place a second device on top of the first.
+  const failing = devicePanelPage({ saved: "0", persist: keepsOld });
+  const f = await executeAction(failing, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
+  assert.equal(f.ok, false);
+  assert.match(f.detail, /^the device was already there, but option-Trigger Delay:option-not-persisted/);
+});
+
+// ------------------------------------------------------------------ probe
+group("ui: gkc probe");
+
+test("the probe says what to type when it has no usable position", () => {
+  const L = new Layout({ originX: 100, originY: 120, gapX: 95, gapY: 68 });
+  assert.deepEqual(probeTarget(L, { at: "r1c2" }), { pos: { x: 290, y: 188 }, note: null });
+  assert.deepEqual(probeTarget(L, { at: "400,300" }), { pos: { x: 400, y: 300 }, note: null });
+
+  const none = probeTarget(L, {});
+  assert.equal(none.pos, null);
+  assert.match(none.note, /no device position known — use a grid cell \(gkc probe --at r0c0\) or screen pixels \(gkc probe --at 400,300\)/);
+
+  const typo = probeTarget(L, { at: "Trigr" });
+  assert.equal(typo.pos, null);
+  assert.match(typo.note, /^"Trigr" is not a position — /);
+
+  const world = probeTarget(L, { at: "world 16000,16000" });
+  assert.equal(world.pos, null);
+  assert.match(world.note, /^"world 16000,16000" is a map position \(world X,Y\); the probe clicks the screen — /);
+});
+
+test("the probe uses a remembered device, and never silently swaps a mistyped --at for it", () => {
+  const L = new Layout({ originX: 100, originY: 120, gapX: 95, gapY: 68 });
+  L.remember("First", { x: 111, y: 222 }, "Trigger");
+  assert.deepEqual(probeTarget(L, {}).pos, { x: 111, y: 222, name: "first" });
+  assert.deepEqual(probeTarget(L, { at: "First" }).pos, { x: 111, y: 222 });
+  assert.deepEqual(probeTarget(L, { name: "first" }).pos, { x: 111, y: 222 });
+  assert.equal(probeTarget(L, { at: "Frist" }).pos, null);
+
+  const W = new Layout();
+  W.remember("Far", { x: 16000, y: 16000, world: true }, "Trigger");
+  assert.match(probeTarget(W, {}).note, /^the first placed device is a map position/);
+  assert.match(probeTarget(W, { name: "Far" }).note, /^"Far" is a map position/);
+});
+
+test("probeEditor needs a page; without a device it writes the note and clicks nothing", async () => {
+  await assert.rejects(() => probeEditor(null, new Layout()), /needs a live editor session/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gkc-ui-probe-"));
+  try {
+    const out = path.join(dir, "probe.json");
+    const page = {
+      url: () => "https://www.gimkit.com/host?id=fake",
+      evaluate: async () => "page text",
+      mouse: { click: () => assert.fail("nothing to click without a device position") },
+      keyboard: { press: () => assert.fail("nothing to press without a device position") },
+    };
+    const r = await probeEditor(page, new Layout(), { at: "world 5,5", out });
+    assert.equal(r.file, out);
+    assert.equal(r.device, null);
+    assert.match(r.note, /map position/);
+    const saved = JSON.parse(fs.readFileSync(out, "utf8"));
+    assert.equal(saved.note, r.note);
+    assert.equal(saved.pageText, "page text");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ is the opened panel the device that was meant?
+group("ui: a panel of another kind of device is turned away");
+
+// The headings each panel showed on the real editor (2026-12-25). A panel names its device's settings, not its kind.
+const PANELS = {
+  Trigger: ["When triggered, transmit on", "Trigger when receiving on", "Trigger Delay", "Visible In-Game"],
+  Button: ["Button Message", "When button pressed, transmit on", "Visible In-Game", "Interaction Duration"],
+  Property: ["Property Name", "Property Type", "Default Value", "Property Scope", "When property value changes, transmit on", "Broadcast value change on game start"],
+  Text: ["Text", "Text Size", "Content Scope"],
+  "Item Granter": ["Item To Grant", "Amount To Grant", "Grant item when receiving on"],
+};
+const settingsOf = (name) => new Set(findCatalogDevice(name).options.map((o) => o.label.replace(/\s+/g, " ").trim().toLowerCase()));
+
+test("each device's panel fits its own kind and no other (the headings seen live)", () => {
+  for (const want of Object.keys(PANELS)) {
+    for (const [shown, headings] of Object.entries(PANELS)) {
+      assert.equal(headingsFit(headings, settingsOf(want)), shown === want, `a ${shown} panel when a ${want} is meant`);
+    }
+  }
+});
+
+test("too little to go by counts as the right device; one unknown heading does not turn a panel away", () => {
+  const trigger = settingsOf("Trigger");
+  assert.equal(headingsFit([], trigger), true);
+  assert.equal(headingsFit(["Something New"], trigger), true, "a single heading says nothing");
+  assert.equal(headingsFit([...PANELS.Trigger, "A Setting Gimkit Added"], trigger), true);
+  assert.equal(headingsFit(["  trigger   DELAY ", "Visible In-Game"], trigger), true, "capitals and spaces do not matter");
+});

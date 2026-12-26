@@ -17,6 +17,38 @@ import { readPanelLabels } from "./editor/device-options.mjs";
 import { ensureBlockWorkspace, dumpBlockRegistry, readSidebarTexts, hasBlocklyWorkspace, openBlocksTab } from "./editor/block-code.mjs";
 
 /**
+ * Which device a probe looks at: the explicit `at`, else the device called `name`, else
+ * the first device this session placed. Returns { pos, note } — `note` says, in words,
+ * why there is no device to open (and what to type instead).
+ *
+ * An `at` that means nothing is reported, never silently replaced by another device. A map
+ * position ("world X,Y") cannot be used: the probe clicks the screen.
+ */
+export function probeTarget(layout, { at, name } = {}) {
+  const how = 'use a grid cell (gkc probe --at r0c0) or screen pixels (gkc probe --at 400,300)';
+  let pos = null;
+  let asked = null;
+  if (at) {
+    asked = at;
+    pos = layout.resolve(at);
+    if (!pos) return { pos: null, note: `"${at}" is not a position — ${how}; a device name only works for a device placed earlier in the same session` };
+  }
+  if (!pos && name) {
+    asked = name;
+    pos = layout.resolve(name);
+  }
+  if (!pos) {
+    const first = [...layout.named.entries()][0];
+    if (first) pos = { x: first[1].x, y: first[1].y, name: first[0], ...(first[1].world ? { world: true } : {}) };
+  }
+  if (!pos) return { pos: null, note: `no device position known — ${how}` };
+  if (pos.world) {
+    return { pos: null, note: `${asked ? `"${asked}"` : "the first placed device"} is a map position (world X,Y); the probe clicks the screen — ${how}` };
+  }
+  return { pos, note: null };
+}
+
+/**
  * @param {import('playwright').Page} page
  * @param {import('./layout.mjs').Layout} layout   used to resolve `at` / `name`
  * @param {object} [opts]
@@ -30,13 +62,7 @@ export async function probeEditor(page, layout, { at, name, event = null, out } 
   const file = out || path.join(CONFIG.outputDir, "probe.json");
   const result = { at: new Date().toISOString(), url: page.url(), device: null, panelLabels: [], blocksSidebar: [], workspace: null, registry: null, pageText: "" };
 
-  let pos = null;
-  if (at) pos = layout.resolve(at);
-  if (!pos && name) pos = layout.resolve(name);
-  if (!pos) {
-    const first = [...layout.named.entries()][0];
-    if (first) pos = { x: first[1].x, y: first[1].y, name: first[0] };
-  }
+  const { pos, note } = probeTarget(layout, { at, name });
   result.pageText = await page.evaluate(() => (document.body?.innerText || "").slice(0, 3000)).catch(() => "");
 
   if (pos) {
@@ -62,12 +88,13 @@ export async function probeEditor(page, layout, { at, name, event = null, out } 
       await dismissDevicePanel(page);
     }
   } else {
-    result.note = "no device position known — pass --at r0c0 / --at x,y or place a device first";
+    result.note = note;
+    log(`probe: ${note}`);
   }
 
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(result, null, 2));
   const types = result.registry?.blocks ? Object.keys(result.registry.blocks).length : 0;
   log(`probe: ${types} block types, ${result.panelLabels.length} panel labels, ${result.blocksSidebar.length} Blocks-tab texts → ${file}`);
-  return { file, blockTypes: types, panelLabels: result.panelLabels.length, blocksSidebar: result.blocksSidebar, workspace: result.workspace, device: result.device };
+  return { file, blockTypes: types, panelLabels: result.panelLabels.length, blocksSidebar: result.blocksSidebar, workspace: result.workspace, device: result.device, ...(result.note ? { note: result.note } : {}) };
 }

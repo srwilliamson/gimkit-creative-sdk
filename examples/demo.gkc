@@ -1,0 +1,32 @@
+# A button that counts its presses on a sign — the smallest map that shows everything working.
+#
+#   Build it:   node src/cli.mjs run examples/demo.gkc --map "Your Map Name"
+#   Play it:    node src/cli.mjs game start
+#               node src/cli.mjs game press "Press Me"
+#               node src/cli.mjs game show "Counter Sign"
+#               node src/cli.mjs game end
+#
+# Positions are map positions ("at world x,y"), so the build lands in the middle of the map
+# whatever the editor window is showing. The player starts on the Spawn Pad, next to the button.
+
+# A wooden floor to stand on (tile numbers: one tile is 64 map pixels).
+terrain "Boardwalk" 244,245 to 256,255
+
+place spawn pad "Start" at world 16000,16000
+place button "Press Me" at world 16000,16100 { Button Message = Press me; Interaction Radius = 150 }
+place text "Counter Sign" at world 16000,15860 { Text = Press the button!; Text Size = 40 }
+place trigger "Adder" at world 15750,16200 { Trigger By Player Collision = No; Visible In-Game = No }
+property presses = 0 at world 16250,16200
+
+# The button transmits "pressed"; the trigger receives it and adds one.
+button "Press Me" transmits pressed
+trigger "Adder" receives pressed
+blocks "Adder" {
+  property presses = {presses} + 1
+  broadcast show-count
+}
+
+# The sign shows the new count.
+blocks "Counter Sign" on show-count {
+  text = "Presses: " + {presses}
+}
