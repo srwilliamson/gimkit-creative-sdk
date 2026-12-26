@@ -2,6 +2,10 @@
 
 Build Gimkit Creative maps from a text file instead of clicking every device into place.
 
+> **Are you an AI assistant asked to write a map?** Read [AI-GUIDE.md](AI-GUIDE.md) first. It is one
+> long file with the rules that prevent failed builds, scripts that work, the whole language and
+> every device with every setting.
+
 You write down what the map should contain —
 
 ```gkc
@@ -1104,6 +1108,7 @@ npm run docs:devices
 | | |
 |---|---|
 | `examples/` | `hello.gkc`, `welcome.gkc` and `welcome.map.json` (the same map twice), `counter.map.json`, `xor-nn.gkc` (a small neural network built from Properties and Triggers) |
+| [AI-GUIDE.md](AI-GUIDE.md) | everything in one file, for an AI assistant that is asked to write a map: rules, working scripts, the language, every device. Made by `npm run docs:ai` from `docs/ai/`, `docs/LANGUAGE.md` and the SDK's tables; its scripts are checked when it is made |
 | `docs/` | [LANGUAGE.md](docs/LANGUAGE.md), [DEVICES.md](docs/DEVICES.md), [PROTOCOL.md](docs/PROTOCOL.md) |
 | `src/cli.mjs`, `src/index.mjs` | the command line, and the entry point for JavaScript |
 | `src/commands.mjs`, `src/blocks.mjs`, `src/blockjson.mjs`, `src/spec.mjs` | the command language, the block-code language and its compiler, the JSON format |

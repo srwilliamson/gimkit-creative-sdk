@@ -1,0 +1,13 @@
+# gimkit-creative-sdk
+
+> Build Gimkit Creative maps from a script (.gkc). A browser extension adds a box to the Gimkit Creative editor: paste a script, Check, Build.
+
+If you are asked to write a map for someone, read this one file. It has the rules, working scripts, the whole language and every device with every setting:
+
+- [AI-GUIDE.md](https://raw.githubusercontent.com/srwilliamson/gimkit-creative-sdk/main/AI-GUIDE.md)
+
+The same material in parts:
+
+- [docs/LANGUAGE.md](https://raw.githubusercontent.com/srwilliamson/gimkit-creative-sdk/main/docs/LANGUAGE.md): the language reference
+- [docs/DEVICES.md](https://raw.githubusercontent.com/srwilliamson/gimkit-creative-sdk/main/docs/DEVICES.md): every device, in tables
+- [examples/demo.gkc](https://raw.githubusercontent.com/srwilliamson/gimkit-creative-sdk/main/examples/demo.gkc): a small working script

@@ -1,0 +1,1489 @@
+# ASHEN CROWN
+# A three-floor dungeon RPG written in the Gimkit Creative SDK language.
+#
+# How to play:
+#   Buttons are invisible. Stand on a label and interact to press it.
+#   Walking across a label does nothing until you interact.
+#   1. Press Warrior, Mage, or Rogue.
+#   2. Press North, South, East, or West to change rooms.
+#   3. Press Search, Rest, Craft, Look, or Stairs while exploring.
+#   4. In a fight press Attack, Defend, Skill, Potion, Bomb, or Flee.
+#   5. At a merchant press Buy Potion, Buy Bomb, Buy Key, or Leave.
+#   6. Answer riddles with Answer A, Answer B, or Answer C.
+#   Goal: two relics, then the throne on floor 3.
+#
+# Offline:
+#   node src/cli.mjs check games/ashen-crown.gkc
+#   node src/cli.mjs rehearse games/ashen-crown.gkc
+#   node src/cli.mjs simulate games/ashen-crown.gkc --start --press "Btn Warrior" --press "Btn East" --press "Btn Buy Potion" --press "Btn Leave" --press "Btn West" --press "Btn North" --press "Btn Attack" --press "Btn Attack" --press "Btn Attack" --seed 1
+#
+# Live:
+#   node src/cli.mjs run games/ashen-crown.gkc --map "Your Map Name"
+#   Stand on the spawn pad. Walk to a label and interact.
+#
+# Modes: 0 class select, 1 explore, 2 combat, 3 shop, 4 puzzle, 5 dead, 6 won
+# Grid: room 0 is south-west. East +1, North +3. Floor 1-3.
+
+options map {
+  Game Clock = "Count Up"
+  Music Track = "Epic Battle"
+  Allow Solo Play = Yes
+  Teams = Cooperative
+  PvP Damage Enabled = No
+  Use Leaderboard = Yes
+  Score Type = Property
+  Score Property = score
+  Score Name = Crown
+  Score Group = Player
+  Background Terrain = "Dungeon Gray"
+}
+
+# ---------------------------------------------------------------------------
+# Terrain: open dungeon floor. Only the outer rim is a wall, so every label
+# can be reached. Old interior walls are cleared first.
+# Tile 250,250 = world 16000.
+# ---------------------------------------------------------------------------
+terrain clear 241,241 to 259,259
+terrain "Dungeon Gray" 242,242 to 258,258
+terrain "Dungeon Blue" 243,249 to 245,252
+terrain "Dungeon Green" 255,249 to 257,252
+terrain "Dungeon Purple" 248,243 to 252,245
+terrain "Castle Tile Red" 248,255 to 252,257
+terrain "Brick & Concrete" 241,241 to 259,241 wall
+terrain "Brick & Concrete" 241,259 to 259,259 wall
+terrain "Brick & Concrete" 241,242 to 241,258 wall
+terrain "Brick & Concrete" 259,242 to 259,258 wall
+
+# ---------------------------------------------------------------------------
+# World devices
+# ---------------------------------------------------------------------------
+place spawn pad "Start" at world 16000,16120 { Visible In-Game = Yes }
+place lifecycle "Game start" at world 15000,14800 {
+  Event = Game Start
+  When event occurs, transmit on = game-start
+}
+place end game "Crown ends" at world 15000,14860 {
+  End the game when receiving on = crown-end
+}
+place notification "Alert" at world 15000,14920 {
+  Notification Title = Ashen Crown
+  Notification Content = Buttons are invisible. Stand on a label and interact. Read the signs and the log.
+  Send notification when receiving on = note
+  Notification Type = Info
+  Send Notification To = Everybody
+}
+place popup "Intro" at world 15000,14980 {
+  Header Text = Ashen Crown — invisible buttons
+  Content Text = Buttons are invisible. Stand on a label and interact to press it. Walking over a label does nothing. First press Warrior, Mage, or Rogue. Then press North, South, East, or West to change rooms. Press Search, Rest, Craft, Look, or Stairs while exploring. In a fight press Attack, Defend, Skill, Potion, Bomb, or Flee. At a shop press Buy Potion, Buy Bomb, Buy Key, or Leave. Answer riddles with A, B, or C. Get two relics, then take the throne.
+  Open popup when receiving on = game-start
+  Call To Action Label = Begin
+  Closable By Player = Yes
+}
+place game overlay "HudOverlay" at world 15000,15040 {
+  Overlay Type = Text
+  Overlay Position = "Top Left"
+  Overlay Text = Stand on a label and interact. Start with a class.
+  Visible On Game Start = Yes
+}
+place waypoint "Throne" at world 16120,15520 {
+  Waypoint Name = Throne
+  Active On Game Start = Yes
+}
+
+place barrier "Red lock" at world 16460,15840 {
+  Active On Game Start = Yes
+  Deactivate when receiving on = open-red
+  Barrier Color = #aa2222
+  Width = 40
+  Height = 120
+}
+place barrier "Blue lock" at world 16460,16000 {
+  Active On Game Start = Yes
+  Deactivate when receiving on = open-blue
+  Barrier Color = #2244aa
+  Width = 40
+  Height = 120
+}
+place barrier "Gold lock" at world 16000,15515 {
+  Active On Game Start = Yes
+  Deactivate when receiving on = open-gold
+  Barrier Color = #ccaa22
+  Width = 120
+  Height = 40
+}
+
+place teleporter "Stair up" at world 15620,15520 {
+  Group = stairs-low
+  Target Group = stairs-high
+  When teleported here, transmit on = do-stairs
+  Visible In-Game = Yes
+}
+place teleporter "Stair high" at world 16380,15520 {
+  Group = stairs-high
+  Target Group = stairs-low
+  Visible In-Game = Yes
+}
+
+place sentry "Hall goblin" at world 15580,16480 {
+  Sentry Name = Goblin
+  Active on Game Start = No
+  Activate sentry when receiving on = fight-on
+  Deactivate sentry when receiving on = fight-off
+  Respawn Enabled = No
+  Sentry Health = 40
+  Show Health Bar = Yes
+  Aim Accuracy = Low
+  Fire Rate = Slow
+}
+place sentry "Vault skeleton" at world 16420,16480 {
+  Sentry Name = Skeleton
+  Active on Game Start = No
+  Activate sentry when receiving on = fight-on
+  Deactivate sentry when receiving on = fight-off
+  Respawn Enabled = No
+  Sentry Health = 55
+  Show Health Bar = Yes
+  Aim Accuracy = Medium
+  Fire Rate = Slow
+}
+place sentry "Ash dragon" at world 15760,15520 {
+  Sentry Name = Ash Dragon
+  Active on Game Start = No
+  Activate sentry when receiving on = boss-on
+  Deactivate sentry when receiving on = fight-off
+  Respawn Enabled = No
+  Sentry Health = 120
+  Show Health Bar = Yes
+  Aim Accuracy = Medium
+  Fire Rate = Medium
+}
+
+place zone "Room SW" at world 14800,14800 {
+  When player enters zone, transmit on = zone-sw
+  Visible In Game = No
+  Width = 250
+  Height = 250
+}
+place zone "Room S" at world 14800,15100 {
+  When player enters zone, transmit on = zone-s
+  Visible In Game = No
+  Width = 250
+  Height = 250
+}
+place zone "Room SE" at world 14800,15400 {
+  When player enters zone, transmit on = zone-se
+  Visible In Game = No
+  Width = 250
+  Height = 250
+}
+
+place prop "Hall barrel" at world 15580,15740 { Prop = medieval/barrel }
+place prop "Hall barrel 2" at world 16420,15740 { Prop = medieval/barrel2 }
+place prop "Throne statue" at world 15880,15520 { Prop = school_biome/statues/statue_01 }
+
+# ---------------------------------------------------------------------------
+# Properties (logic bank, west of the dungeon)
+# ---------------------------------------------------------------------------
+property hp = 1 at world 11800,11800
+property maxhp = 1 at world 11800,11860
+property atk = 1 at world 11800,11920
+property def = 1 at world 11800,11980
+property mag = 1 at world 11800,12040
+property gold = 0 at world 11800,12100
+property xp = 0 at world 11800,12160
+property lvl = 1 at world 11800,12220
+property flr = 1 at world 11800,12280
+property rm = 0 at world 11800,12340
+property mode = 0 at world 11800,12400
+property prev = 0 at world 11800,12460
+property ehp = 0 at world 11800,12520
+property emax = 0 at world 11800,12580
+property eatk = 0 at world 11800,12640
+property edef = 0 at world 11800,12700
+property eid = 0 at world 11800,12760
+property potion = 1 at world 11800,12820
+property bomb = 0 at world 11800,12880
+property keyr = 0 at world 11800,12940
+property keyb = 0 at world 11800,13000
+property keyg = 0 at world 11800,13060
+property herb = 0 at world 11800,13120
+property relic = 0 at world 11800,13180
+property cleared = 0 at world 11800,13240
+property score = 0 at world 11800,13300
+property shield = 0 at world 11800,13360
+property poison = 0 at world 11800,13420
+property stun = 0 at world 11800,13480
+property cd = 0 at world 11800,13540
+property klass = 0 at world 11800,13600
+property puzzle = 0 at world 11800,13660
+property log = "Stand on Warrior, Mage, or Rogue and interact." at world 11800,13720
+
+# ---------------------------------------------------------------------------
+# HUD
+# ---------------------------------------------------------------------------
+place text "Title" at world 16000,15555 { Text = ASHEN CROWN; Text Size = 28; Text Color = #f0d080; Stroke Width = 4; Stroke Color = #1a1208 }
+place text "HudStats" at world 16000,15590 { Text = Stand on Warrior, Mage, or Rogue and interact.; Text Size = 14; Text Color = #ffffff; Stroke Width = 3; Stroke Color = #1a1208 }
+place text "HudLog" at world 16000,15620 { Text = Buttons are invisible. Interact on a label.; Text Size = 13; Text Color = #ffe9b0; Stroke Width = 3; Stroke Color = #1a1208 }
+place text "HudFoe" at world 16000,15648 { Text = No foe yet. Pick a class first.; Text Size = 13; Text Color = #ff8866; Stroke Width = 3; Stroke Color = #1a1208 }
+place text "HudInv" at world 16000,15674 { Text = Signs name every invisible button.; Text Size = 12; Text Color = #aaddff; Stroke Width = 3; Stroke Color = #1a1208 }
+place text "HowTo" at world 16000,15702 { Text = STAND ON A LABEL AND INTERACT. Walking over it does nothing.; Text Size = 13; Text Color = #ffffff; Stroke Width = 3; Stroke Color = #1a1208 }
+
+# ---------------------------------------------------------------------------
+# Invisible buttons. Labels show where to stand. Walking over a label does
+# nothing until the player interacts. Old walk-over pads are removed.
+# Grid: columns 15640..16440 step 160. Rows stay inside the outer walls.
+# ---------------------------------------------------------------------------
+remove "Pad Warrior"
+remove "Pad Mage"
+remove "Pad Rogue"
+remove "Pad North"
+remove "Pad South"
+remove "Pad West"
+remove "Pad East"
+remove "Pad Search"
+remove "Pad Rest"
+remove "Pad Craft"
+remove "Pad Look"
+remove "Pad Stairs"
+remove "Pad Attack"
+remove "Pad Defend"
+remove "Pad Skill"
+remove "Pad Potion"
+remove "Pad Bomb"
+remove "Pad Flee"
+remove "Pad Buy Potion"
+remove "Pad Buy Bomb"
+remove "Pad Buy Key"
+remove "Pad Leave"
+remove "Pad Ans A"
+remove "Pad Ans B"
+remove "Pad Ans C"
+remove "Scout"
+remove "Camp"
+remove "Brew"
+remove "Drink"
+remove "Throw"
+remove "Climb"
+remove "Survey"
+remove "Craft"
+remove "Rest"
+remove "Search"
+remove "Stairs"
+remove "Look"
+
+place text "SignClass" at world 16040,15735 { Text = CLASS  —  interact on Warrior, Mage, or Rogue; Text Size = 13; Text Color = #f0d080; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn Warrior" transmits pick-war message "Warrior: pick this class" hidden at world 15880,15770
+button "Btn Mage" transmits pick-mag message "Mage: pick this class" hidden at world 16040,15770
+button "Btn Rogue" transmits pick-rog message "Rogue: pick this class" hidden at world 16200,15770
+place text "LblWarrior" at world 15880,15802 { Text = Warrior; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblMage" at world 16040,15802 { Text = Mage; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblRogue" at world 16200,15802 { Text = Rogue; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+place text "SignMove" at world 15960,15840 { Text = MOVE  —  interact to change rooms; Text Size = 13; Text Color = #f0d080; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn North" transmits go-n message "North: move one room" hidden at world 15720,15875
+button "Btn South" transmits go-s message "South: move one room" hidden at world 15880,15875
+button "Btn West" transmits go-w message "West: move one room" hidden at world 16040,15875
+button "Btn East" transmits go-e message "East: move one room" hidden at world 16200,15875
+place text "LblNorth" at world 15720,15907 { Text = North; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblSouth" at world 15880,15907 { Text = South; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblWest" at world 16040,15907 { Text = West; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblEast" at world 16200,15907 { Text = East; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+place text "SignRiddle" at world 16040,15945 { Text = RIDDLE  —  interact on A, B, or C; Text Size = 13; Text Color = #f0d080; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn Ans A" transmits ans-a message "Answer A" hidden at world 15880,15980
+button "Btn Ans B" transmits ans-b message "Answer B" hidden at world 16040,15980
+button "Btn Ans C" transmits ans-c message "Answer C" hidden at world 16200,15980
+place text "LblAnsA" at world 15880,16012 { Text = Answer A; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblAnsB" at world 16040,16012 { Text = Answer B; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblAnsC" at world 16200,16012 { Text = Answer C; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+place text "SignExplore" at world 16040,16170 { Text = EXPLORE  —  Search Rest Craft Look Stairs; Text Size = 13; Text Color = #f0d080; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn Search" transmits do-search message "Search this room" hidden at world 15720,16205
+button "Btn Rest" transmits do-rest message "Rest at a shrine" hidden at world 15880,16205
+button "Btn Craft" transmits do-craft message "Craft two herbs into a potion" hidden at world 16040,16205
+button "Btn Look" transmits do-look message "Look: reread this room" hidden at world 16200,16205
+button "Btn Stairs" transmits do-stairs message "Stairs: climb a floor" hidden at world 16360,16205
+place text "LblSearch" at world 15720,16237 { Text = Search; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblRest" at world 15880,16237 { Text = Rest; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblCraft" at world 16040,16237 { Text = Craft; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblLook" at world 16200,16237 { Text = Look; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblStairs" at world 16360,16237 { Text = Stairs; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+place text "SignFight" at world 16040,16275 { Text = FIGHT  —  only while a foe is up; Text Size = 13; Text Color = #ff8866; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn Attack" transmits act-atk message "Attack the foe" hidden at world 15640,16310
+button "Btn Defend" transmits act-def message "Defend this turn" hidden at world 15800,16310
+button "Btn Skill" transmits act-skill message "Use your class skill" hidden at world 15960,16310
+button "Btn Potion" transmits act-pot message "Drink a potion" hidden at world 16120,16310
+button "Btn Bomb" transmits act-bomb message "Throw a bomb" hidden at world 16280,16310
+button "Btn Flee" transmits act-flee message "Try to flee" hidden at world 16440,16310
+place text "LblAttack" at world 15640,16342 { Text = Attack; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblDefend" at world 15800,16342 { Text = Defend; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblSkill" at world 15960,16342 { Text = Skill; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblPotion" at world 16120,16342 { Text = Potion; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblBomb" at world 16280,16342 { Text = Bomb; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblFlee" at world 16440,16342 { Text = Flee; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+place text "SignShop" at world 15960,16380 { Text = SHOP  —  Potion 8g, Bomb 12g, Red key 20g; Text Size = 13; Text Color = #aaddff; Stroke Width = 3; Stroke Color = #1a1208 }
+button "Btn Buy Potion" transmits buy-pot message "Buy Potion 8g" hidden at world 15720,16415
+button "Btn Buy Bomb" transmits buy-bomb message "Buy Bomb 12g" hidden at world 15880,16415
+button "Btn Buy Key" transmits buy-key message "Buy Key 20g" hidden at world 16040,16415
+button "Btn Leave" transmits shop-leave message "Leave shop" hidden at world 16200,16415
+place text "LblBuyPot" at world 15720,16447 { Text = Buy Potion; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblBuyBomb" at world 15880,16447 { Text = Buy Bomb; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblBuyKey" at world 16040,16447 { Text = Buy Key; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+place text "LblLeave" at world 16200,16447 { Text = Leave shop; Text Size = 12; Text Color = #ffffff; Stroke Width = 2; Stroke Color = #1a1208 }
+
+options "Btn Warrior" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Mage" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Rogue" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn North" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn South" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn West" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn East" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Ans A" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Ans B" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Ans C" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Search" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Rest" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Craft" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Look" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Stairs" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Attack" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Defend" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Skill" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Potion" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Bomb" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Flee" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Buy Potion" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Buy Bomb" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Buy Key" { Interaction Duration = Instant; Interaction Radius = 75 }
+options "Btn Leave" { Interaction Duration = Instant; Interaction Radius = 75 }
+
+# ---------------------------------------------------------------------------
+# Logic triggers
+# ---------------------------------------------------------------------------
+place trigger "Boot" at world 12200,11800 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "PickWar" at world 12200,11860 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "PickMag" at world 12200,11920 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "PickRog" at world 12200,11980 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "MoveN" at world 12200,12040 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "MoveS" at world 12200,12100 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "MoveE" at world 12200,12160 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "MoveW" at world 12200,12220 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "EnterRoom" at world 12200,12280 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "EnterLock2" at world 12320,12240 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "EnterOk" at world 12320,12280 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L10" at world 12400,11800 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L11" at world 12400,11850 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L12" at world 12400,11900 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L13" at world 12400,11950 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L14" at world 12400,12000 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L15" at world 12400,12050 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L16" at world 12400,12100 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L17" at world 12400,12150 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L18" at world 12400,12200 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L20" at world 12400,12250 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L21" at world 12400,12300 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L22" at world 12400,12350 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L23" at world 12400,12400 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L24" at world 12400,12450 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L25" at world 12400,12500 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L26" at world 12400,12550 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L27" at world 12400,12600 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L28" at world 12400,12650 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L30" at world 12400,12700 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L31" at world 12400,12750 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L32" at world 12400,12800 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L33" at world 12400,12850 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L34" at world 12400,12900 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L35" at world 12400,12950 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L36" at world 12400,13000 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L37" at world 12400,13050 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "L38" at world 12400,13100 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "SpawnFoe" at world 12200,12700 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "SpawnMid" at world 12320,12700 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "SpawnFoeB" at world 12200,12760 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "SpawnGo" at world 12320,12760 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "Loot2" at world 12320,13540 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "AtkGate" at world 12200,12820 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoAtk" at world 12200,12880 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "AfterHit" at world 12200,12940 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DefGate" at world 12200,13000 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "SkillGate" at world 12200,13060 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoSkill" at world 12200,13120 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "PotGate" at world 12200,13180 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "BombGate" at world 12200,13240 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "FleeGate" at world 12200,13300 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "EnemyTurn" at world 12200,13360 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "EnemyHit" at world 12200,13420 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "Victory" at world 12200,13480 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "Loot" at world 12200,13540 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "LevelUp" at world 12200,13600 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "Defeat" at world 12200,13660 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "Win" at world 12200,13720 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "BuyPot" at world 12200,13780 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "BuyBomb" at world 12200,13840 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "BuyKey" at world 12200,13900 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "LeaveShop" at world 12200,13960 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "AnsA" at world 12200,14020 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "AnsB" at world 12200,14080 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "AnsC" at world 12200,14140 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "PuzzleOk" at world 12200,14200 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoCraft" at world 12200,14260 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoRest" at world 12200,14320 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoSearch" at world 12200,14380 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoStairs" at world 12200,14440 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "DoLook" at world 12200,14500 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "ZoneSW" at world 12200,14560 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "ZoneS" at world 12200,14620 { Visible In-Game = No; Trigger By Player Collision = No }
+place trigger "ZoneSE" at world 12200,14680 { Visible In-Game = No; Trigger By Player Collision = No }
+
+trigger "Boot" receives game-start
+trigger "PickWar" receives pick-war
+trigger "PickMag" receives pick-mag
+trigger "PickRog" receives pick-rog
+trigger "MoveN" receives go-n
+trigger "MoveS" receives go-s
+trigger "MoveE" receives go-e
+trigger "MoveW" receives go-w
+trigger "EnterRoom" receives enter-room
+trigger "EnterLock2" receives enter-lock2
+trigger "EnterOk" receives enter-ok
+trigger "L10" receives look-1-0
+trigger "L11" receives look-1-1
+trigger "L12" receives look-1-2
+trigger "L13" receives look-1-3
+trigger "L14" receives look-1-4
+trigger "L15" receives look-1-5
+trigger "L16" receives look-1-6
+trigger "L17" receives look-1-7
+trigger "L18" receives look-1-8
+trigger "L20" receives look-2-0
+trigger "L21" receives look-2-1
+trigger "L22" receives look-2-2
+trigger "L23" receives look-2-3
+trigger "L24" receives look-2-4
+trigger "L25" receives look-2-5
+trigger "L26" receives look-2-6
+trigger "L27" receives look-2-7
+trigger "L28" receives look-2-8
+trigger "L30" receives look-3-0
+trigger "L31" receives look-3-1
+trigger "L32" receives look-3-2
+trigger "L33" receives look-3-3
+trigger "L34" receives look-3-4
+trigger "L35" receives look-3-5
+trigger "L36" receives look-3-6
+trigger "L37" receives look-3-7
+trigger "L38" receives look-3-8
+trigger "SpawnFoe" receives spawn-foe
+trigger "SpawnMid" receives spawn-mid
+trigger "SpawnFoeB" receives spawn-foe-b
+trigger "SpawnGo" receives spawn-go
+trigger "Loot2" receives loot-2
+trigger "AtkGate" receives act-atk
+trigger "DoAtk" receives do-atk
+trigger "AfterHit" receives after-hit
+trigger "DefGate" receives act-def
+trigger "SkillGate" receives act-skill
+trigger "DoSkill" receives do-skill
+trigger "PotGate" receives act-pot
+trigger "BombGate" receives act-bomb
+trigger "FleeGate" receives act-flee
+trigger "EnemyTurn" receives enemy-turn
+trigger "EnemyHit" receives enemy-hit
+trigger "Victory" receives victory
+trigger "Loot" receives loot
+trigger "LevelUp" receives level-up
+trigger "Defeat" receives defeat
+trigger "Win" receives crown-win
+trigger "BuyPot" receives buy-pot
+trigger "BuyBomb" receives buy-bomb
+trigger "BuyKey" receives buy-key
+trigger "LeaveShop" receives shop-leave
+trigger "AnsA" receives ans-a
+trigger "AnsB" receives ans-b
+trigger "AnsC" receives ans-c
+trigger "PuzzleOk" receives puzzle-ok
+trigger "DoCraft" receives do-craft
+trigger "DoRest" receives do-rest
+trigger "DoSearch" receives do-search
+trigger "DoStairs" receives do-stairs
+trigger "DoLook" receives do-look
+trigger "ZoneSW" receives zone-sw
+trigger "ZoneS" receives zone-s
+trigger "ZoneSE" receives zone-se
+
+# ---------------------------------------------------------------------------
+# Block code
+# ---------------------------------------------------------------------------
+blocks "Boot" {
+  property mode = 0
+  property flr = 1
+  property rm = 0
+  property log = "Interact on Warrior, Mage, or Rogue. Walking over a label does nothing."
+  broadcast hud
+  broadcast note
+}
+
+blocks "PickWar" {
+  if {mode} != 0 {
+    property log = "Class already chosen. Walk North South East or West to move."
+    broadcast hud
+  } else {
+    property klass = 1
+    property maxhp = 42
+    property hp = 42
+    property atk = 8
+    property def = 5
+    property mag = 2
+    property mode = 1
+    property log = "Warrior ready. Walk North South East or West. Search rooms. Stairs climb floors."
+    broadcast hud
+  }
+}
+
+blocks "PickMag" {
+  if {mode} != 0 {
+    property log = "Class already chosen. Walk North South East or West to move."
+    broadcast hud
+  } else {
+    property klass = 2
+    property maxhp = 28
+    property hp = 28
+    property atk = 4
+    property def = 2
+    property mag = 11
+    property mode = 1
+    property log = "Mage ready. Walk Skill in a fight to hurl fire. Walk move pads to travel."
+    broadcast hud
+  }
+}
+
+blocks "PickRog" {
+  if {mode} != 0 {
+    property log = "Class already chosen. Walk North South East or West to move."
+    broadcast hud
+  } else {
+    property klass = 3
+    property maxhp = 32
+    property hp = 32
+    property atk = 7
+    property def = 3
+    property mag = 4
+    property mode = 1
+    property log = "Rogue ready. Walk Skill in a fight to backstab. Walk move pads to travel."
+    broadcast hud
+  }
+}
+
+blocks "MoveN" {
+  if {mode} != 1 {
+    property log = "Finish the fight, shop, or riddle before moving rooms."
+    broadcast hud
+  } else {
+    set Y = floor({rm} / 3)
+    if Y >= 2 {
+      property log = "The north wall is sealed."
+      broadcast hud
+    } else {
+      property prev = {rm}
+      property rm = {rm} + 3
+      broadcast enter-room
+    }
+  }
+}
+
+blocks "MoveS" {
+  if {mode} != 1 {
+    property log = "Finish the fight, shop, or riddle before moving rooms."
+    broadcast hud
+  } else {
+    set Y = floor({rm} / 3)
+    if Y <= 0 {
+      property log = "The south wall is sealed."
+      broadcast hud
+    } else {
+      property prev = {rm}
+      property rm = {rm} - 3
+      broadcast enter-room
+    }
+  }
+}
+
+blocks "MoveE" {
+  if {mode} != 1 {
+    property log = "Finish the fight, shop, or riddle before moving rooms."
+    broadcast hud
+  } else {
+    set X = {rm} % 3
+    if X >= 2 {
+      property log = "The east wall is sealed."
+      broadcast hud
+    } else {
+      property prev = {rm}
+      property rm = {rm} + 1
+      broadcast enter-room
+    }
+  }
+}
+
+blocks "MoveW" {
+  if {mode} != 1 {
+    property log = "Finish the fight, shop, or riddle before moving rooms."
+    broadcast hud
+  } else {
+    set X = {rm} % 3
+    if X <= 0 {
+      property log = "The west wall is sealed."
+      broadcast hud
+    } else {
+      property prev = {rm}
+      property rm = {rm} - 1
+      broadcast enter-room
+    }
+  }
+}
+
+blocks "EnterRoom" {
+  if {flr} == 1 and {rm} == 5 and {keyr} < 1 {
+    property rm = {prev}
+    property log = "A red lock holds this door. Buy the red key from the floor 1 merchant."
+    broadcast hud
+  } else if {flr} == 2 and {rm} == 5 and {keyb} < 1 {
+    property rm = {prev}
+    property log = "A blue lock holds this door. Beat the floor 1 vault skeleton for the blue key."
+    broadcast hud
+  } else {
+    broadcast enter-lock2
+  }
+}
+
+blocks "EnterLock2" {
+  if {flr} == 3 and {rm} == 7 and {keyg} < 1 {
+    property rm = {prev}
+    property log = "A gold lock holds this door. Beat the floor 2 vault skeleton for the gold key."
+    broadcast hud
+  } else if {flr} == 3 and {rm} == 8 and {relic} < 2 {
+    property rm = {prev}
+    property log = "The throne needs two relics. Beat vault wardens, then walk East."
+    broadcast hud
+  } else {
+    broadcast enter-ok
+  }
+}
+
+blocks "EnterOk" {
+  if {flr} == 1 and {rm} == 5 { broadcast open-red }
+  if {flr} == 2 and {rm} == 5 { broadcast open-blue }
+  if {flr} == 3 and {rm} == 7 { broadcast open-gold }
+  broadcast "look-" + {flr} + "-" + {rm}
+}
+
+blocks "L10" {
+  property mode = 1
+  property log = "Ash hall. Walk East for the merchant. Walk North for a sleeping goblin. Walk Search to look around."
+  broadcast hud
+}
+
+blocks "L11" {
+  property mode = 3
+  property log = "Merchant. Walk Buy Potion 8g, Buy Bomb 12g, Buy Key 20g, or Leave shop."
+  broadcast hud
+}
+
+blocks "L12" {
+  property mode = 4
+  property puzzle = 1
+  property log = "Riddle: I have keys but no lock. Walk Answer A River, B Piano, or C Map."
+  broadcast hud
+}
+
+blocks "L13" {
+  set Bit = 8
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The goblin is gone. Walk Search, then move on."
+    broadcast hud
+  } else {
+    property eid = 2
+    broadcast spawn-foe
+  }
+}
+
+blocks "L14" {
+  set Bit = 16
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property log = "The cache is empty."
+    broadcast hud
+  } else {
+    property gold = {gold} + 12
+    property herb = {herb} + 1
+    property score = {score} + 15
+    property cleared = {cleared} + Bit
+    property log = "A cache: 12 gold and a herb. Walk Craft later if you have two herbs."
+    broadcast hud
+  }
+}
+
+blocks "L15" {
+  set Bit = 32
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The vault is empty. The blue key is gone."
+    broadcast hud
+  } else {
+    property eid = 3
+    broadcast spawn-foe
+  }
+}
+
+blocks "L16" {
+  property mode = 1
+  property log = "Quiet shrine. Walk Rest to heal. Walk Craft to turn two herbs into a potion."
+  broadcast hud
+}
+
+blocks "L17" {
+  set Bit = 128
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The ash knight is dust. Walk East, then walk Stairs."
+    broadcast hud
+  } else {
+    property eid = 5
+    broadcast spawn-foe
+  }
+}
+
+blocks "L18" {
+  property mode = 1
+  property log = "Stairs to floor 2. Beat the ash knight west of here, then walk Stairs."
+  broadcast hud
+}
+
+blocks "L20" {
+  property mode = 1
+  property log = "Floor 2 start. Walk North South East or West. Walk Look to reread this room."
+  broadcast hud
+}
+
+blocks "L21" {
+  set Bit = 1024
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The mage circle is cold."
+    broadcast hud
+  } else {
+    property eid = 4
+    broadcast spawn-foe
+  }
+}
+
+blocks "L22" {
+  set Bit = 2048
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property log = "The crystal niche is empty."
+    broadcast hud
+  } else {
+    property gold = {gold} + 18
+    property herb = {herb} + 1
+    property bomb = {bomb} + 1
+    property score = {score} + 20
+    property cleared = {cleared} + Bit
+    property log = "Crystal niche: 18 gold, a herb, a bomb."
+    broadcast hud
+  }
+}
+
+blocks "L23" {
+  property mode = 4
+  property puzzle = 2
+  property log = "Riddle: 2 + 2 * 3. Walk Answer A 6, B 8, or C 10."
+  broadcast hud
+}
+
+blocks "L24" {
+  property mode = 3
+  property log = "Merchant. Walk Buy Potion, Buy Bomb, Buy Key, or Leave shop."
+  broadcast hud
+}
+
+blocks "L25" {
+  set Bit = 16384
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The blue vault is empty."
+    broadcast hud
+  } else {
+    property eid = 3
+    broadcast spawn-foe
+  }
+}
+
+blocks "L26" {
+  property mode = 1
+  property log = "Second shrine. Walk Rest to heal, or Craft two herbs into a potion."
+  broadcast hud
+}
+
+blocks "L27" {
+  set Bit = 65536
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The copper warden is gone."
+    broadcast hud
+  } else {
+    property eid = 5
+    broadcast spawn-foe
+  }
+}
+
+blocks "L28" {
+  property mode = 1
+  property log = "Stairs to the throne floor. Beat the copper warden, then walk Stairs."
+  broadcast hud
+}
+
+blocks "L30" {
+  property mode = 1
+  property log = "Floor 3 start. Two relics open the throne. Walk Look if you need a reminder."
+  broadcast hud
+}
+
+blocks "L31" {
+  set Bit = 524288
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The elite guard is gone."
+    broadcast hud
+  } else {
+    property eid = 4
+    broadcast spawn-foe
+  }
+}
+
+blocks "L32" {
+  property mode = 4
+  property puzzle = 3
+  property log = "Riddle: I speak with no mouth. Walk Answer A Echo, B River, or C Crown."
+  broadcast hud
+}
+
+blocks "L33" {
+  set Bit = 2097152
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property log = "The last cache is empty."
+    broadcast hud
+  } else {
+    property gold = {gold} + 25
+    property potion = {potion} + 1
+    property relic = {relic} + 1
+    property score = {score} + 40
+    property cleared = {cleared} + Bit
+    property log = "Last cache: 25 gold, a potion, a relic."
+    broadcast hud
+  }
+}
+
+blocks "L34" {
+  property mode = 3
+  property log = "Last merchant. Walk Buy Potion, Buy Bomb, Buy Key, or Leave shop."
+  broadcast hud
+}
+
+blocks "L35" {
+  set Bit = 8388608
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The elite hall is silent."
+    broadcast hud
+  } else {
+    property eid = 7
+    broadcast spawn-foe
+  }
+}
+
+blocks "L36" {
+  property mode = 1
+  property log = "Throne shrine. Walk Rest before the dragon. Two relics open the east door."
+  broadcast hud
+}
+
+blocks "L37" {
+  set Bit = 33554432
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property mode = 1
+    property log = "The gold vault is empty. The throne is east."
+    broadcast hud
+  } else {
+    property eid = 5
+    broadcast spawn-foe
+  }
+}
+
+blocks "L38" {
+  set Bit = 67108864
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 1 {
+    property log = "The throne is empty. The crown is yours."
+    broadcast hud
+  } else {
+    property eid = 6
+    broadcast spawn-foe
+    broadcast boss-on
+  }
+}
+
+blocks "SpawnFoe" {
+  if {eid} == 1 {
+    property emax = 8
+    property ehp = 8
+    property eatk = 3
+    property edef = 0
+    property log = "A cave rat lunges. Walk Attack, Defend, Skill, Potion, Bomb, or Flee."
+    broadcast spawn-go
+  } else if {eid} == 2 {
+    property emax = 14
+    property ehp = 14
+    property eatk = 5
+    property edef = 1
+    property log = "A goblin blocks the way. Walk Attack or Skill. Potion heals. Flee may work."
+    broadcast spawn-go
+  } else {
+    broadcast spawn-mid
+  }
+}
+
+blocks "SpawnMid" {
+  if {eid} == 3 {
+    property emax = 18
+    property ehp = 18
+    property eatk = 6
+    property edef = 3
+    property poison = 1
+    property log = "Skeleton knight. Poison ticks each hit. Walk Potion to cure it, or Attack."
+    broadcast spawn-go
+  } else if {eid} == 4 {
+    property emax = 16
+    property ehp = 16
+    property eatk = 8
+    property edef = 1
+    property log = "Ash mage. Walk Attack, Skill, Defend, Potion, or Bomb."
+    broadcast spawn-go
+  } else {
+    broadcast spawn-foe-b
+  }
+}
+
+blocks "SpawnFoeB" {
+  if {eid} == 5 {
+    property emax = 36
+    property ehp = 36
+    property eatk = 9
+    property edef = 4
+    property log = "Vault warden. Flee will fail. Walk Attack, Skill, Defend, Potion, or Bomb."
+  } else if {eid} == 7 {
+    property emax = 28
+    property ehp = 28
+    property eatk = 10
+    property edef = 3
+    property log = "Elite guard. Flee will fail. Walk Attack, Skill, Defend, Potion, or Bomb."
+  } else {
+    property emax = 72
+    property ehp = 72
+    property eatk = 11
+    property edef = 5
+    property log = "Ash Dragon. Flee will fail. Walk Attack, Skill, Defend, Potion, or Bomb."
+  }
+  broadcast spawn-go
+}
+
+blocks "SpawnGo" {
+  property mode = 2
+  property shield = 0
+  property stun = 0
+  broadcast fight-on
+  broadcast hud
+  broadcast note
+}
+
+blocks "AtkGate" {
+  if {mode} != 2 {
+    property log = "No foe here. Walk into a guarded room, then walk Attack."
+    broadcast hud
+  } else {
+    broadcast do-atk
+  }
+}
+
+blocks "DoAtk" {
+  set Roll = random(1, 20)
+  set Dmg = {atk} + Roll - {edef}
+  if {klass} == 3 and Roll >= 16 { set Dmg = Dmg * 2 }
+  if {klass} != 3 and Roll >= 19 { set Dmg = Dmg * 2 }
+  if Dmg < 1 { set Dmg = 1 }
+  property ehp = {ehp} - Dmg
+  property log = "You hit for " + Dmg + " damage."
+  if {cd} > 0 { property cd = {cd} - 1 }
+  broadcast after-hit
+}
+
+blocks "AfterHit" {
+  if {ehp} <= 0 {
+    broadcast victory
+  } else {
+    broadcast enemy-turn
+  }
+}
+
+blocks "DefGate" {
+  if {mode} != 2 {
+    property log = "Defend only works in a fight. Walk into a guarded room first."
+    broadcast hud
+  } else {
+    property shield = {def} + 4
+    property log = "You raise a guard. The foe still gets a turn."
+    if {cd} > 0 { property cd = {cd} - 1 }
+    broadcast enemy-turn
+  }
+}
+
+blocks "SkillGate" {
+  if {mode} != 2 {
+    property log = "Skill only works in a fight. Walk into a guarded room first."
+    broadcast hud
+  } else if {cd} > 0 {
+    property log = "Skill is cooling down. Walk Attack or Defend this turn."
+    broadcast hud
+  } else {
+    broadcast do-skill
+  }
+}
+
+blocks "DoSkill" {
+  property cd = 2
+  set Dmg = {atk} + {mag} + random(3, 8)
+  if {klass} == 1 { property stun = 1 }
+  if {klass} == 3 { set Dmg = Dmg + {atk} }
+  property ehp = {ehp} - Dmg
+  property log = "Skill hits for " + Dmg + "."
+  broadcast after-hit
+}
+
+blocks "PotGate" {
+  if {potion} < 1 {
+    property log = "No potions left. Buy one at a merchant, or Craft two herbs."
+    broadcast hud
+  } else if {mode} == 5 or {mode} == 6 {
+    property log = "The run is over."
+    broadcast hud
+  } else {
+    property potion = {potion} - 1
+    property hp = {hp} + 14
+    if {hp} > {maxhp} { property hp = {maxhp} }
+    property poison = 0
+    property log = "You drink a potion and recover health."
+    if {mode} == 2 { broadcast enemy-turn } else { broadcast hud }
+  }
+}
+
+blocks "BombGate" {
+  if {mode} != 2 {
+    property log = "Bomb only works in a fight. Buy bombs at a merchant."
+    broadcast hud
+  } else if {bomb} < 1 {
+    property log = "No bombs left. Walk Buy Bomb at a merchant."
+    broadcast hud
+  } else {
+    property bomb = {bomb} - 1
+    property ehp = {ehp} - 16
+    property log = "The bomb bursts for 16 damage."
+    broadcast after-hit
+  }
+}
+
+blocks "FleeGate" {
+  if {mode} != 2 {
+    property log = "Flee only works in a fight against a weaker foe."
+    broadcast hud
+  } else if {eid} >= 5 {
+    property log = "This foe will not let you flee. Walk Attack, Skill, Defend, Potion, or Bomb."
+    broadcast hud
+  } else {
+    set Roll = random(1, 10)
+    if Roll >= 5 {
+      property mode = 1
+      property rm = {prev}
+      property poison = 0
+      property log = "You slip away to the last room. Press a move button to try again."
+      broadcast fight-off
+      broadcast hud
+    } else {
+      property log = "Flee failed. The foe attacks. Walk Attack or Defend."
+      broadcast enemy-turn
+    }
+  }
+}
+
+blocks "EnemyTurn" {
+  if {stun} == 1 {
+    property stun = 0
+    property log = {log} + " The foe is stunned."
+    broadcast hud
+  } else {
+    broadcast enemy-hit
+  }
+}
+
+blocks "EnemyHit" {
+  set Dmg = {eatk} + random(1, 4) - {def} - {shield}
+  if Dmg < 1 { set Dmg = 1 }
+  property shield = 0
+  property hp = {hp} - Dmg
+  if {poison} > 0 { property hp = {hp} - 2 }
+  property log = "The foe hits for " + Dmg + "."
+  if {hp} <= 0 {
+    broadcast defeat
+  } else {
+    broadcast hud
+  }
+}
+
+blocks "Victory" {
+  property mode = 1
+  property poison = 0
+  property stun = 0
+  property shield = 0
+  broadcast fight-off
+  broadcast loot
+}
+
+blocks "Loot" {
+  set Id = ({flr} - 1) * 9 + {rm}
+  set Bit = 2 ^ Id
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 0 { property cleared = {cleared} + Bit }
+  property gold = {gold} + 6 + {eid} * 2
+  property xp = {xp} + 8 + {eid} * 3
+  property log = "Victory. Loot is added. Press a move button to keep exploring."
+  broadcast loot-2
+}
+
+blocks "Loot2" {
+  property score = {score} + 10 + {eid} * 5
+  if {eid} == 3 and {flr} == 1 { property keyb = 1 }
+  if {eid} == 3 and {flr} == 2 { property keyg = 1 }
+  if {eid} == 5 { property relic = {relic} + 1 }
+  if {eid} == 2 { property herb = {herb} + 1 }
+  if {eid} == 6 {
+    broadcast crown-win
+  } else {
+    broadcast level-up
+  }
+}
+
+blocks "LevelUp" {
+  set Need = {lvl} * 18
+  if {xp} >= Need {
+    property xp = {xp} - Need
+    property lvl = {lvl} + 1
+    property maxhp = {maxhp} + 6
+    property hp = {maxhp}
+    property atk = {atk} + 1
+    property def = {def} + 1
+    property mag = {mag} + 1
+    property log = "Level up. HP, attack, defense, and magic rose. Press a move button to continue."
+  }
+  broadcast hud
+  broadcast note
+}
+
+blocks "Defeat" {
+  property mode = 5
+  property hp = 0
+  property log = "You fell. The run is over. Start a new game to try again."
+  broadcast fight-off
+  broadcast hud
+  broadcast note
+}
+
+blocks "Win" {
+  property mode = 6
+  property score = {score} + 100 + {hp} + {gold}
+  property log = "The Ashen Crown is yours. Score " + {score} + "."
+  broadcast hud
+  broadcast note
+  broadcast crown-end
+}
+
+blocks "BuyPot" {
+  if {mode} != 3 {
+    property log = "No merchant here. Walk East from the floor 1 start, or find later shops."
+    broadcast hud
+  } else if {gold} < 8 {
+    property log = "Not enough gold. Win fights or open caches, then come back."
+    broadcast hud
+  } else {
+    property gold = {gold} - 8
+    property potion = {potion} + 1
+    property log = "Bought a potion. Walk Leave shop when you are done."
+    broadcast hud
+  }
+}
+
+blocks "BuyBomb" {
+  if {mode} != 3 {
+    property log = "No merchant here. Walk East from the floor 1 start, or find later shops."
+    broadcast hud
+  } else if {gold} < 12 {
+    property log = "Not enough gold. Win fights or open caches, then come back."
+    broadcast hud
+  } else {
+    property gold = {gold} - 12
+    property bomb = {bomb} + 1
+    property log = "Bought a bomb. Walk Leave shop when you are done."
+    broadcast hud
+  }
+}
+
+blocks "BuyKey" {
+  if {mode} != 3 {
+    property log = "No merchant here. Walk East from the floor 1 start, or find later shops."
+    broadcast hud
+  } else if {gold} < 20 {
+    property log = "Not enough gold. Win fights or open caches, then come back."
+    broadcast hud
+  } else if {keyr} >= 1 {
+    property log = "You already have the red key. Walk Leave shop, then go to the red lock."
+    broadcast hud
+  } else {
+    property gold = {gold} - 20
+    property keyr = 1
+    property log = "Bought the red key. Walk Leave shop, then find the red lock."
+    broadcast open-red
+    broadcast hud
+  }
+}
+
+blocks "LeaveShop" {
+  if {mode} != 3 {
+    property log = "You are not in a shop. Leave only works at a merchant."
+    broadcast hud
+  } else {
+    property mode = 1
+    property log = "You leave the merchant. Press a move button to continue."
+    broadcast hud
+  }
+}
+
+blocks "AnsA" {
+  if {mode} != 4 {
+    property log = "No riddle here. Answer pads only work in a riddle room."
+    broadcast hud
+  } else if {puzzle} == 3 {
+    broadcast puzzle-ok
+  } else {
+    property log = "Wrong answer. Read the riddle on the log, then walk A, B, or C again."
+    broadcast hud
+  }
+}
+
+blocks "AnsB" {
+  if {mode} != 4 {
+    property log = "No riddle here. Answer pads only work in a riddle room."
+    broadcast hud
+  } else if {puzzle} == 1 or {puzzle} == 2 {
+    broadcast puzzle-ok
+  } else {
+    property log = "Wrong answer. Read the riddle on the log, then walk A, B, or C again."
+    broadcast hud
+  }
+}
+
+blocks "AnsC" {
+  if {mode} != 4 {
+    property log = "No riddle here. Answer pads only work in a riddle room."
+    broadcast hud
+  } else {
+    property log = "Wrong answer. Read the riddle on the log, then walk A, B, or C again."
+    broadcast hud
+  }
+}
+
+blocks "PuzzleOk" {
+  set Id = ({flr} - 1) * 9 + {rm}
+  set Bit = 2 ^ Id
+  set Seen = floor({cleared} / Bit) % 2
+  if Seen == 0 {
+    property cleared = {cleared} + Bit
+    property gold = {gold} + 10
+    property xp = {xp} + 10
+    property score = {score} + 25
+  }
+  property mode = 1
+  property puzzle = 0
+  property log = "Correct. Gold and score added. Press a move button to continue."
+  broadcast hud
+}
+
+blocks "DoCraft" {
+  if {mode} != 1 {
+    property log = "Craft only works while exploring. Finish the fight, shop, or riddle first."
+    broadcast hud
+  } else if {herb} < 2 {
+    property log = "Need two herbs to craft. Search rooms and beat goblins for herbs."
+    broadcast hud
+  } else {
+    property herb = {herb} - 2
+    property potion = {potion} + 1
+    property log = "You brew a potion from two herbs. Walk Potion to drink it."
+    broadcast hud
+  }
+}
+
+blocks "DoRest" {
+  if {mode} != 1 {
+    property log = "Rest only works while exploring, and only in a shrine room."
+    broadcast hud
+  } else if {rm} != 6 {
+    property log = "No shrine here. Shrines are the middle room of each floor. Walk Rest there."
+    broadcast hud
+  } else {
+    property hp = {hp} + 12
+    if {hp} > {maxhp} { property hp = {maxhp} }
+    property poison = 0
+    property log = "The shrine mends you. Press a move button to continue."
+    broadcast hud
+  }
+}
+
+blocks "DoSearch" {
+  if {mode} != 1 {
+    property log = "Search only works while exploring. Finish the fight, shop, or riddle first."
+    broadcast hud
+  } else if {rm} == 0 and {flr} == 1 and {gold} < 5 {
+    property gold = {gold} + 5
+    property log = "You find 5 gold under the ash. Walk East to the merchant."
+    broadcast hud
+  } else {
+    property log = "Floor " + {flr} + " room " + {rm} + ". Walk Look to reread the room, then move."
+    broadcast hud
+  }
+}
+
+blocks "DoStairs" {
+  if {mode} != 1 or {rm} != 8 or {flr} >= 3 {
+    property log = "No stairs here. Stairs are in room 8 of floors 1 and 2, after the warden falls."
+    broadcast hud
+  } else {
+    set Need = ({flr} - 1) * 9 + 7
+    set Bit = 2 ^ Need
+    set Seen = floor({cleared} / Bit) % 2
+    if Seen == 0 {
+      property log = "The stairs stay sealed. Beat the warden in the room beside these stairs."
+      broadcast hud
+    } else {
+      property flr = {flr} + 1
+      property rm = 0
+      property prev = 0
+      broadcast enter-room
+    }
+  }
+}
+
+blocks "DoLook" {
+  if {mode} == 0 {
+    property log = "Interact on Warrior, Mage, or Rogue to begin."
+    broadcast hud
+  } else {
+    broadcast "look-" + {flr} + "-" + {rm}
+  }
+}
+
+blocks "ZoneSW" {
+  if {mode} == 0 {
+    property log = "Interact on Warrior, Mage, or Rogue. Then use the move pads."
+    broadcast hud
+  } else if {mode} == 1 {
+    property log = "This hall is only the control plaza. Walk North South East or West to change rooms."
+    broadcast hud
+  }
+}
+blocks "ZoneS" {
+  if {mode} == 0 {
+    property log = "Interact on Warrior, Mage, or Rogue. Then use the move pads."
+    broadcast hud
+  } else if {mode} == 1 {
+    property log = "Walk a labeled pad to act. Move pads change rooms. Look rereads this room."
+    broadcast hud
+  }
+}
+blocks "ZoneSE" {
+  if {mode} == 0 {
+    property log = "Interact on Warrior, Mage, or Rogue. Then use the move pads."
+    broadcast hud
+  } else if {mode} == 1 {
+    property log = "Fight pads work only when a foe is up. Shop pads work only at a merchant."
+    broadcast hud
+  }
+}
+
+blocks "HudStats" on hud {
+  text = "HP " + {hp} + "/" + {maxhp} + " ATK " + {atk} + " DEF " + {def} + " MAG " + {mag} + " LV " + {lvl} + " F" + {flr} + "R" + {rm}
+}
+blocks "HudLog" on hud {
+  text = {log}
+}
+blocks "HudFoe" on hud {
+  if {mode} == 2 {
+    text = "FOE HP " + {ehp} + "/" + {emax} + " ATK " + {eatk} + " DEF " + {edef}
+  } else if {mode} == 5 {
+    text = "YOU DIED"
+  } else if {mode} == 6 {
+    text = "CROWN CLAIMED  SCORE " + {score}
+  } else {
+    text = "No foe. Gold " + {gold} + "  XP " + {xp} + "  Score " + {score} + "  Interact on a label"
+  }
+}
+blocks "HudInv" on hud {
+  text = "Pot " + {potion} + " Bomb " + {bomb} + " Herb " + {herb} + " Relic " + {relic} + " Keys R" + {keyr} + " B" + {keyb} + " G" + {keyg}
+}
+blocks "HudOverlay" on hud {
+  text = "HP " + {hp} + "/" + {maxhp} + "  " + {log}
+}
+blocks "Alert" on note {
+  notify("Ashen Crown", {log})
+}
+blocks "Intro" on game-start {
+  header("Ashen Crown")
+  content("Buttons are invisible. Stand on a label and interact. Pick a class, move with North South East West, fight with Attack, and bring two relics to the throne.")
+}
+
+place end of game widget "Score card" at world 15000,15100 {
+  Widget Type = Statistic
+  Property = score
+  statisticLabel = Crown
+  Widget Placement = Featured
+}
+place end of game widget "Gold card" at world 15000,15160 {
+  Widget Type = Statistic
+  Property = gold
+  statisticLabel = Gold
+}
+place end of game widget "Time card" at world 15000,15220 {
+  Widget Type = "Game Time"
+  gameTimeLabel = Time
+}

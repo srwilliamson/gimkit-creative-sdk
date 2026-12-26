@@ -25,6 +25,8 @@
     "repl:dry": "node src/cli.mjs repl --dry-run",
     "docs:devices": "node scripts/make-device-docs.mjs",
     "docs:devices:check": "node scripts/make-device-docs.mjs --check",
+    "docs:ai": "node scripts/make-ai-guide.mjs",
+    "docs:ai:check": "node scripts/make-ai-guide.mjs --check",
     "build:extension": "node scripts/build-extension.mjs",
     "test:extension": "node scripts/test-extension.mjs"
   },
