@@ -287,6 +287,14 @@ export async function selectDevicesCategory(page) {
   return clickTextForce(page, [/^devices$/i, "Devices"]);
 }
 
+/**
+ * Put `query` into the Devices search box. Resolves to
+ *   "typed"  the box was changed: the list is given 650 ms to show the new results
+ *   "shown"  the box already held exactly this text — the list on screen IS the result of this
+ *            search (the Devices panel stays open between placements, and the one before was
+ *            of the same kind), so there is nothing to wait for
+ *   false    no search box
+ */
 export async function searchDevice(page, query) {
   const ok = await page.evaluate(
     ({ q }) => {
@@ -295,21 +303,23 @@ export async function searchDevice(page, query) {
         if (!ph.includes("search") && !ph.includes("device")) continue;
         const r = input.getBoundingClientRect();
         if (r.width < 40) continue;
+        const same = input.value === q;
         input.focus();
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(input, q);
         else input.value = q;
         input.dispatchEvent(new InputEvent("input", { bubbles: true, data: q }));
         input.dispatchEvent(new Event("change", { bubbles: true }));
-        return true;
+        return same ? "shown" : "typed";
       }
       return false;
     },
     { q: query },
   );
+  if (ok === "shown") return "shown";
   if (ok) {
     await page.waitForTimeout(650);
-    return true;
+    return "typed";
   }
 
   const search = page.locator('input[placeholder*="Search" i], input[placeholder*="device" i]').first();
@@ -317,7 +327,7 @@ export async function searchDevice(page, query) {
     await search.scrollIntoViewIfNeeded().catch(() => {});
     await search.fill(query, { force: true, timeout: CLICK_TIMEOUT }).catch(() => {});
     await page.waitForTimeout(650);
-    return true;
+    return "typed";
   }
   return false;
 }
@@ -437,13 +447,21 @@ export async function placeOneDevice(page, gkcDeviceType, x, y) {
     return false;
   }
 
-  if (!(await searchDevice(page, gkcDeviceType))) {
+  let searched = await searchDevice(page, gkcDeviceType);
+  if (!searched) {
     log(`  Search box missing — reopening Devices`);
     if (!(await ensureDevicesPanel(page))) return false;
-    if (!(await searchDevice(page, gkcDeviceType))) return false;
+    searched = await searchDevice(page, gkcDeviceType);
+    if (!searched) return false;
   }
 
-  const picked = await pickDeviceFromResults(page, gkcDeviceType);
+  let picked = await pickDeviceFromResults(page, gkcDeviceType);
+  if (!picked && searched === "shown") {
+    // The list that was on screen did not have it after all: give it the time a new search
+    // gets, and look once more — so this is never worse than waiting first.
+    await page.waitForTimeout(650);
+    picked = await pickDeviceFromResults(page, gkcDeviceType);
+  }
   if (!picked) {
     // Nothing is in hand: do not click the map, and do not leave Gimkit's Add panel open over it.
     log(`  Could not pick "${gkcDeviceType}" — check Devices search`);

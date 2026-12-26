@@ -21,7 +21,7 @@ import { group, test, assert } from "./harness.mjs";
 import { envNumber, CONFIG } from "../src/editor/config.mjs";
 import { rotateLogIfLarge } from "../src/editor/configure-log.mjs";
 import { GKC, parseMapId } from "../src/editor/gkc-knowledge.mjs";
-import { chooseDeviceResult, isDeviceResult, waitUntil, dismissDevicePanel } from "../src/editor/editor-actions.mjs";
+import { chooseDeviceResult, isDeviceResult, waitUntil, dismissDevicePanel, searchDevice, placeOneDevice } from "../src/editor/editor-actions.mjs";
 import { headingsFit } from "../src/editor/device-editor.mjs";
 import { findDevice as findCatalogDevice } from "../src/catalog.mjs";
 import { cdpEndpoint } from "../src/editor/browser-launch.mjs";
@@ -466,6 +466,108 @@ test("among equals: right-most, then largest; a prefix is used only when nothing
 test("the picker works when rebuilt from its source, as it is inside the page", () => {
   const inPage = new Function(`return (${chooseDeviceResult.toString()});`)();
   assert.equal(inPage([{ text: "flag capture zone", left: 5, area: 5 }, { text: "flag", left: 1, area: 1 }], "Flag"), 1);
+});
+
+// ------------------------------------------------------------------ the Devices search between placements
+group("ui: placing the same kind of device again does not wait for a search that is already on screen");
+
+/**
+ * A fake Devices panel that is open, with its search box. The search script runs for real
+ * against the box. `results(query)`: the device names the list shows for a search text;
+ * `slow`: the list answers a pick only at the second look.
+ */
+function devicesPanelPage({ results = (q) => [q], slow = false } = {}) {
+  const s = { box: "", waits: [], mapClicks: [], picked: [], inputEvents: 0, looks: 0 };
+  const input = {
+    placeholder: "Search for devices",
+    getBoundingClientRect: () => ({ width: 260, height: 32 }),
+    focus() {},
+    dispatchEvent(e) {
+      if (e.type === "input") s.inputEvents += 1;
+    },
+    get value() {
+      return s.box;
+    },
+    set value(v) {
+      s.box = v;
+    },
+  };
+  const globals = {
+    document: { querySelectorAll: (sel) => (sel === "input" ? [input] : []) },
+    HTMLInputElement: { prototype: {} },
+    InputEvent: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+  };
+  return {
+    state: s,
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
+    mouse: { click: async (x, y) => void s.mapClicks.push([x, y]) },
+    keyboard: { press: async () => {} },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "q" in arg) return runAsPageScript(fn, arg, globals);
+      if (arg && typeof arg === "object" && "chooseSource" in arg) {
+        s.looks += 1;
+        if (slow && s.looks === 1) return null;
+        const name = results(s.box).find((r) => r.toLowerCase() === arg.name);
+        if (!name) return null;
+        s.picked.push(name);
+        return { clicked: true, text: arg.name, exact: true };
+      }
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return false;
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: false };
+      if (src.includes("devicesOpen")) return { addOpen: true, devicesOpen: true, deviceDetailOpen: false };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      throw unexpectedScript(fn);
+    },
+  };
+}
+
+test("the search box says whether it was changed (typed) or already held the text (shown)", async () => {
+  const page = devicesPanelPage();
+  assert.equal(await searchDevice(page, "Trigger"), "typed");
+  assert.deepEqual(page.state.waits, [650], "a new search gets its 650 ms");
+  assert.equal(await searchDevice(page, "Trigger"), "shown");
+  assert.deepEqual(page.state.waits, [650], "the same search again: nothing to wait for");
+  assert.equal(await searchDevice(page, "trigger"), "typed", "another text, even if only in capitals, is a new search");
+  assert.equal(page.state.inputEvents, 3, "the box is written every time, as before");
+  const none = { evaluate: async () => false, locator: () => ({ first() { return this; }, count: async () => 0 }) };
+  assert.equal(await searchDevice(none, "Trigger"), false);
+});
+
+test("three placements: the second of the same kind skips the 650 ms, another kind waits again", async () => {
+  const page = devicesPanelPage();
+  const place = async (type, x) => {
+    page.state.waits.length = 0;
+    assert.equal(await placeOneDevice(page, type, x, 300), true);
+    return [...page.state.waits];
+  };
+  // After the search: 400 ms for the picked tile, 120 ms after the click on the map, the placing pause.
+  const rest = [400, 120, CONFIG.placeDelayMs];
+  assert.deepEqual(await place("Trigger", 400), [650, ...rest]);
+  assert.deepEqual(await place("Trigger", 500), rest, "the list already shows the result of this search");
+  assert.deepEqual(await place("Button", 600), [650, ...rest]);
+  assert.deepEqual(page.state.picked, ["Trigger", "Trigger", "Button"]);
+  assert.deepEqual(page.state.mapClicks, [[400, 300], [500, 300], [600, 300]]);
+});
+
+test("if the list on screen does not have the device after all, it gets the usual 650 ms and one more look", async () => {
+  const page = devicesPanelPage({ slow: true });
+  page.state.box = "Trigger"; // left there by the placement before
+  assert.equal(await placeOneDevice(page, "Trigger", 400, 300), true);
+  assert.deepEqual(page.state.waits, [650, 400, 120, CONFIG.placeDelayMs]);
+
+  // A device the list never shows: nothing is picked, and the map is not clicked.
+  const missing = devicesPanelPage({ results: () => [] });
+  missing.state.box = "Trigger";
+  assert.equal(await placeOneDevice(missing, "Trigger", 400, 300), false);
+  assert.deepEqual(missing.state.mapClicks, [], "a place that cannot pick its device type does not click the map");
+  assert.deepEqual(missing.state.waits, [650]);
 });
 
 // ------------------------------------------------------------------ comparing values
