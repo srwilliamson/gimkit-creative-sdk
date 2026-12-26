@@ -403,7 +403,11 @@ Sets what a Text device shows. `size` is the Text Size (6 to 144), `color` the T
   a second sign needs a position of its own.) When no Text stands there,
   one is placed — also when another Text somewhere else shows the same words or has them as
   its name. So the same words at two positions are two Texts. A later command by that name
-  (`blocks "Hello" …`) means the first of them; the other is reached by its position.
+  (`blocks "Hello" …`, `option "Hello" …`, `wire … -> "Hello"`) means the first of them, also
+  when it gives a position: those commands find a device by its name. Only `text … at`,
+  `read at` and `remove at` reach the second one by where it is. A second sign that needs
+  block code or options of its own gets a name of its own:
+  `place text "Second" at r1c0 { Text = Hello }`, then `blocks "Second" …`.
 - To run a script again after the map view has moved without getting a second sign, give
   the position as `at world …`, or place the Text with a name
   (`place text "Title" at … { Text = Welcome }`) and leave the position out afterwards.
