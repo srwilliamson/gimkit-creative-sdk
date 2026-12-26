@@ -15,7 +15,25 @@
 
 const Z = "2147483647";
 const KEYS = { pos: "gkc_builder_pos", script: "gkc_builder_script", open: "gkc_builder_open", stop: "gkc_builder_stop" };
-const COLORS = { bg: "rgba(14,17,25,.97)", line: "#2a3140", text: "#dfe6f5", dim: "#8b94aa", ok: "#7ee2a0", bad: "#ff8f8f", warn: "#ffd36b", accent: "#9fb4ff" };
+const COLORS = { bg: "rgba(14,17,25,.97)", line: "#2a3140", text: "rgba(255,255,255,.85)", dim: "rgba(255,255,255,.6)", ok: "#8ff0b0", bad: "#ffb3b3", warn: "#ffe08a", accent: "#9fb4ff" };
+/**
+ * The editor's own side panel (what its "+" opens), as measured on the real page: an Ant Design
+ * drawer from the right — 600 px wide, this purple, a 57 px header with a close cross, 24 px of
+ * padding, a title in "Fugaz One", a 45 % black mask over the rest, 0.3 s to slide in and out.
+ * The menu's panel is built to the same measures (its own elements and styles: the page's rules
+ * hang on a generated class name that changes when Gimkit updates).
+ */
+const DRAWER = {
+  width: 600,
+  bg: "rgb(70, 29, 147)",
+  headLine: "rgba(120, 49, 254, 0.38)",
+  mask: "rgba(0, 0, 0, 0.45)",
+  shadow: "rgba(0,0,0,.08) -6px 0 16px 0, rgba(0,0,0,.12) -3px 0 6px -4px, rgba(0,0,0,.05) -9px 0 28px 8px",
+  ms: 300,
+  font: "GimkitSF, sans-serif",
+  titleFont: '"Fugaz One", sans-serif',
+  tile: "background:rgba(255,255,255,.1);border:3px solid rgba(255,255,255,.1);border-radius:6px;transition:background .2s ease-in-out;",
+};
 
 const store = {
   get(key, fallback = "") {
@@ -200,6 +218,21 @@ export function copyOfAddButton(add, { label = "Build from a script", icon = "fa
       }
     }
   }
+  // Another icon is another width: the copy is held at the width of the page's own button, its
+  // icon in the middle, so that the two are the same size to the pixel.
+  const w = add.getBoundingClientRect().width;
+  const face = b.querySelector(".btn-front");
+  if (w > 0) {
+    b.style.width = `${w}px`;
+    b.style.boxSizing = "border-box";
+    if (face) {
+      face.style.boxSizing = "border-box";
+      face.style.width = "100%";
+      face.style.paddingLeft = "0";
+      face.style.paddingRight = "0";
+      face.style.textAlign = "center";
+    }
+  }
   wrap.append(b);
   return wrap;
 }
@@ -278,27 +311,58 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   };
 
   // ---------------------------------------------------------------- the panel
+  // A drawer from the right, built to the measures of the editor's own (see DRAWER): a mask over
+  // the page, and the panel sliding in over 0.3 s.
+  const drawer = el("div", "position:fixed;inset:0;display:none;");
+  drawer.id = "gkcBuilderDrawer";
+  const mask = el("div", `position:absolute;inset:0;background:${DRAWER.mask};opacity:0;transition:opacity ${DRAWER.ms}ms;`);
+  mask.id = "gkcBuilderMask";
   const panel = el(
     "div",
-    `position:fixed;display:none;flex-direction:column;gap:7px;width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:hidden;box-sizing:border-box;padding:10px 11px;border-radius:12px;background:${COLORS.bg};border:1px solid ${COLORS.line};box-shadow:0 6px 28px rgba(0,0,0,.6);`,
+    `position:absolute;top:0;right:0;bottom:0;width:${DRAWER.width}px;max-width:100vw;display:flex;flex-direction:column;box-sizing:border-box;background:${DRAWER.bg};color:${COLORS.text};font:400 14px/1.5 ${DRAWER.font};box-shadow:${DRAWER.shadow};transform:translateX(100%);transition:transform ${DRAWER.ms}ms;outline:none;`,
   );
   panel.id = "gkcBuilderPanel";
   panel.tabIndex = -1; // a click on the log or the status line keeps the focus (and Ctrl+Enter) in the panel
-  panel.style.outline = "none";
 
-  const head = el("div", "display:flex;align-items:center;gap:8px;");
-  const title = el("div", `flex:1;font-weight:800;color:${COLORS.accent};`, "Build this map from a script");
-  const ver = el("div", `color:${COLORS.dim};font-size:10px;`, version ? `gkc ${version}` : "");
-  const close = el("div", `cursor:pointer;padding:0 6px;font-size:16px;line-height:18px;color:${COLORS.dim};`, "×");
+  const head = el("div", `display:flex;flex:0 0 auto;align-items:center;box-sizing:border-box;height:57px;padding:16px 24px;font-size:16px;line-height:1.5;border-bottom:1px solid ${DRAWER.headLine};`);
+  const close = el("div", "display:inline-flex;width:24px;height:24px;border-radius:4px;justify-content:center;align-items:center;margin-right:8px;color:rgba(255,255,255,.45);cursor:pointer;transition:all .2s;");
+  close.id = "gkcBuilderClose";
   close.title = "Close";
-  head.append(title, ver, close);
+  close.setAttribute("role", "button");
+  close.setAttribute("aria-label", "Close");
+  {
+    // the same cross the editor's drawer shows
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "64 64 896 896");
+    svg.setAttribute("width", "16");
+    svg.setAttribute("height", "16");
+    svg.setAttribute("fill", "currentColor");
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", "M799.86 166.31c.02 0 .04.02.08.06l57.69 57.7c.04.03.05.05.06.08a.12.12 0 010 .06c0 .03-.02.05-.06.09L569.93 512l287.7 287.7c.04.04.05.06.06.09a.12.12 0 010 .07c0 .02-.02.04-.06.08l-57.7 57.69c-.03.04-.05.05-.07.06a.12.12 0 01-.07 0c-.03 0-.05-.02-.09-.06L512 569.93l-287.7 287.7c-.04.04-.06.05-.09.06a.12.12 0 01-.07 0c-.02 0-.04-.02-.08-.06l-57.69-57.7c-.04-.03-.05-.05-.06-.07a.12.12 0 010-.07c0-.03.02-.05.06-.09L454.07 512l-287.7-287.7c-.04-.04-.05-.06-.06-.09a.12.12 0 010-.07c0-.02.02-.04.06-.08l57.7-57.69c.03-.04.05-.05.07-.06a.12.12 0 01.07 0c.03 0 .05.02.09.06L512 454.07l287.7-287.7c.04-.04.06-.05.09-.06a.12.12 0 01.07 0z");
+    svg.append(path);
+    close.append(svg);
+  }
+  close.addEventListener("mouseenter", () => {
+    close.style.color = "rgba(255,255,255,.85)";
+    close.style.background = "rgba(255,255,255,.12)";
+  });
+  close.addEventListener("mouseleave", () => {
+    close.style.color = "rgba(255,255,255,.45)";
+    close.style.background = "none";
+  });
+  const ver = el("div", `margin-left:auto;color:rgba(255,255,255,.45);font-size:12px;`, version ? `gkc ${version}` : "");
+  head.append(close, ver);
 
-  const status = el("div", `color:${COLORS.dim};font-size:11px;`, "Looking for the editor…");
+  const body = el("div", "flex:1 1 0;min-height:0;box-sizing:border-box;padding:24px;overflow:auto;display:flex;flex-direction:column;gap:12px;");
+  const title = el("div", `font-family:${DRAWER.titleFont};font-size:38px;font-weight:600;line-height:46px;text-transform:uppercase;text-align:center;margin:5px 0 3px;color:${COLORS.text};`, "Build");
+
+  const status = el("div", `color:${COLORS.dim};font-size:14px;text-align:center;margin-bottom:10px;`, "Looking for the editor…");
   status.id = "gkcBuilderStatus";
 
   const input = el(
     "textarea",
-    `width:100%;height:230px;flex:0 1 auto;min-height:70px;max-height:55vh;resize:vertical;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid ${COLORS.line};background:#0b0e15;color:${COLORS.text};font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;tab-size:2;white-space:pre;outline:none;`,
+    `width:100%;flex:3 1 220px;min-height:120px;resize:none;box-sizing:border-box;padding:12px;${DRAWER.tile}color:#fff;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;tab-size:2;white-space:pre;outline:none;`,
   );
   input.id = "gkcBuilderInput";
   input.spellcheck = false;
@@ -308,12 +372,17 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   input.placeholder = 'Paste a .gkc script here, for example:\n\nplace button "Go" at r0c0\nbutton "Go" transmits go\nplace text "Sign" at r0c1 { Text = Press the button }\nblocks "Sign" on go { text = "Pressed!" }';
   input.value = store.get(KEYS.script, "");
 
-  const bar = el("div", "display:flex;align-items:center;gap:7px;flex-wrap:wrap;");
-  const btnCss = (border, bg, color) => `cursor:pointer;user-select:none;padding:5px 13px;border-radius:7px;border:1px solid ${border};background:${bg};color:${color};font-weight:800;`;
-  const check = el("div", btnCss("#3a4152", "#1f2330", COLORS.text), "Check");
+  const bar = el("div", "display:flex;flex:0 0 auto;align-items:center;gap:10px;flex-wrap:wrap;");
+  // (Tiles like the ones in the editor's own panel: a tenth of white, a little more under the mouse.)
+  const btnCss = (border, bg, color) => `cursor:pointer;user-select:none;padding:8px 22px;border-radius:6px;border:3px solid ${border};background:${bg};color:${color};font-weight:700;font-size:15px;transition:filter .2s ease-in-out;`;
+  const check = el("div", btnCss("rgba(255,255,255,.1)", "rgba(255,255,255,.1)", "#fff"), "Check");
   check.id = "gkcBuilderCheck";
   check.title = "Check the script without changing the map";
-  const build = el("div", btnCss("#3a6a4a", "#15291c", COLORS.ok), "Build");
+  const build = el("div", btnCss("rgb(46,125,50)", "rgb(46,125,50)", "#fff"), "Build");
+  for (const b of [check, build]) {
+    b.addEventListener("mouseenter", () => (b.style.filter = "brightness(1.2)"));
+    b.addEventListener("mouseleave", () => (b.style.filter = "none"));
+  }
   build.id = "gkcBuilderBuild";
   build.title = "Check the script, then build it on this map (Ctrl+Enter)";
   const stopLabel = el("label", `display:flex;align-items:center;gap:4px;color:${COLORS.dim};cursor:pointer;user-select:none;`);
@@ -333,12 +402,14 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
 
   const out = el(
     "div",
-    `flex:1 1 110px;min-height:84px;max-height:34vh;overflow:auto;padding:7px 8px;border-radius:8px;border:1px solid ${COLORS.line};background:#0b0e15;font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;white-space:pre-wrap;word-break:break-word;`,
+    `flex:2 1 150px;min-height:100px;overflow:auto;box-sizing:border-box;padding:10px 12px;border-radius:6px;background:rgba(0,0,0,.28);font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;white-space:pre-wrap;word-break:break-word;`,
   );
   out.id = "gkcBuilderLog";
 
-  panel.append(head, status, input, bar, out);
-  root.append(button, dock, panel);
+  body.append(title, status, input, bar, out);
+  panel.append(head, body);
+  drawer.append(mask, panel);
+  root.append(button, dock, drawer);
 
   // ---------------------------------------------------------------- the log
   const LINE_COLOR = { ok: COLORS.ok, bad: COLORS.bad, warn: COLORS.warn, plain: COLORS.text };
@@ -362,39 +433,35 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   // ---------------------------------------------------------------- showing and hiding
   const keysDown = new Set(); // keys whose press the menu kept (see the listeners further down)
   let open = false;
-  const anchor = () => (mode === "docked" ? dock : button);
-  const fitPanel = () => {
-    const b = anchor().getBoundingClientRect();
-    const w = Math.min(520, window.innerWidth - 24);
-    panel.style.left = `${Math.max(12, Math.min(window.innerWidth - w - 12, b.left))}px`;
-    // On the side of the button with more room, held by the edge next to the button: the panel
-    // grows away from it as the log fills, and never past the window (the log scrolls instead).
-    const above = b.top - 20;
-    const below = window.innerHeight - b.bottom - 20;
-    if (above >= below) {
-      panel.style.top = "auto";
-      panel.style.bottom = `${window.innerHeight - b.top + 8}px`;
-      panel.style.maxHeight = `${Math.max(220, above)}px`;
-    } else {
-      panel.style.bottom = "auto";
-      panel.style.top = `${b.bottom + 8}px`;
-      panel.style.maxHeight = `${Math.max(220, below)}px`;
-    }
-  };
+  const fitPanel = () => {}; // the drawer holds the right edge of the window by itself
+  let closing = null;
   const setOpen = (v, { remember = true } = {}) => {
     open = !!v;
     // A closed panel must not keep the keyboard: the caret leaves the box, and keys are the editor's again.
     if (!open && document.activeElement && panel.contains(document.activeElement)) document.activeElement.blur();
     if (!open) keysDown.clear();
-    panel.style.display = open ? "flex" : "none";
+    clearTimeout(closing);
+    if (open) {
+      drawer.style.display = "block";
+      void drawer.offsetWidth; // from "not there" to "there": let the slide start from outside
+      mask.style.opacity = "1";
+      panel.style.transform = "translateX(0)";
+    } else {
+      mask.style.opacity = "0";
+      panel.style.transform = "translateX(100%)";
+      closing = setTimeout(() => {
+        if (!open) drawer.style.display = "none";
+      }, DRAWER.ms);
+    }
     // (When the menu hides itself — the editor went away for a moment — the choice stays the person's.)
     if (remember) store.set(KEYS.open, open ? "1" : "0");
     if (open) {
       hint();
-      fitPanel();
       refresh();
     }
+    if (shown) layout(); // the button goes while the panel is open, as the editor's do, and comes back with it
   };
+  mask.addEventListener("click", () => setOpen(false));
 
   // ---------------------------------------------------------------- the editor's state
   let last = null;
@@ -430,12 +497,26 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
       return;
     }
     const add = findAddButton(document, root);
+    if (open) {
+      // The editor takes its buttons away while its panel is open: so does the menu.
+      if (add) {
+        dockSeen = true;
+        mode = "docked";
+      }
+      dock.style.display = "none";
+      button.style.display = "none";
+      return;
+    }
     if (add) {
       dockSeen = true;
       const was = mode;
       mode = "docked";
       button.style.display = "none";
       putInDock(add);
+      // …and as see-through as the page's own button is at this moment (it fades with its bar).
+      let opacity = 1;
+      for (let p = add; p && p !== document.documentElement; p = p.parentElement) opacity *= parseFloat(getComputedStyle(p).opacity) || 0;
+      dock.style.opacity = opacity >= 0.999 ? "" : String(opacity);
       if (was !== "docked") {
         if (open) fitPanel();
         else if (was === "none" && store.get(KEYS.open, "0") === "1") setOpen(true);
@@ -443,21 +524,21 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
       return;
     }
     if (dockSeen) {
-      // The editor's own button is away (its Add panel is open): ours goes with it — unless our
-      // panel is open, which then stays where it is with its button.
+      // The editor's own button is away (its Add panel is open): ours goes with it.
       mode = "docked";
-      if (!open) dock.style.display = "none";
+      dock.style.display = "none";
       return;
     }
     // No "+" on this page (yet). Give the editor a moment to draw its buttons before settling for
     // a button of our own; a test page has none and gets it at once.
     if (!always && Date.now() - shownSince < 4000) return;
-    if (mode !== "floating") {
+    if (mode !== "floating" || button.style.display === "none") {
+      const first = mode !== "floating";
       mode = "floating";
       dock.style.display = "none";
       button.style.display = "block";
       home();
-      if (store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
+      if (first && store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
     }
   }
 
@@ -540,8 +621,6 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
       // selected are indented (Shift+Tab: taken back), never replaced.
       e.preventDefault();
       indent(input, e.shiftKey);
-    } else if (e.key === "Escape") {
-      input.blur();
     }
   });
 
@@ -654,6 +733,31 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   const follow = setInterval(() => {
     if (shown && !document.hidden) layout();
   }, 300);
+  // …and at once when the page changes something (it hides all its buttons in one step when a
+  // panel opens): the copy must go and come in the same frame, not a moment later.
+  // (A change is answered before the browser paints it — so the copy is never a frame behind —
+  // and at most once per frame; what comes later in the same frame is looked at with the next.)
+  let doneThisFrame = false;
+  let again = false;
+  const watcher = new MutationObserver((list) => {
+    if (!shown || list.every((m) => root.contains(m.target))) return;
+    if (doneThisFrame) {
+      again = true;
+      return;
+    }
+    doneThisFrame = true;
+    layout();
+    requestAnimationFrame(() => {
+      doneThisFrame = false;
+      if (again && shown) layout();
+      again = false;
+    });
+  });
+  watcher.observe(document.body || document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["style", "class"] });
+  // Escape closes the panel, as it closes the editor's.
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setOpen(false);
+  });
 
   return {
     root,
@@ -667,6 +771,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     remove() {
       clearInterval(timer);
       clearInterval(follow);
+      watcher.disconnect();
       root.remove();
     },
   };

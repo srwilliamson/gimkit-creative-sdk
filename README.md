@@ -891,7 +891,9 @@ After that:
 1. Open one of your maps in the Creative editor. Beside Gimkit's own **+** button (top right)
    there is a second button that looks the same, with a `>_` on it. It is only there on a map
    you can edit.
-2. Click it and paste a `.gkc` script — or a JSON map — into the box.
+2. Click it: a panel slides in from the right, the way the editor's own **+** panel does (the
+   same width, colour and close cross). Paste a `.gkc` script — or a JSON map — into the box.
+   The cross, Escape, or a click beside the panel closes it.
 3. **Check** lists mistakes with their line and adds up the map memory, without changing
    anything. **Build** (or Ctrl+Enter anywhere in the panel) checks, builds, and saves the map;
    the log shows each step, as `gkc run` does, and ends by saying whether the map was saved.
@@ -907,8 +909,9 @@ What to know:
 - The button is a copy of the page's own **+** button, made from that element when the page
   is open: the same classes, so the same colours, size, hover and press, also after Gimkit
   restyles its buttons. Its icon is the terminal icon of the icon font the page already uses.
-  It stands one gap to the left of the **+**, follows it when the window changes, and goes away
-  with it while Gimkit's Add panel is open. On a page where no such button is found, a plain
+  It is exactly as large as the **+**, stands one gap to its left, follows it when the window
+  changes, and goes away and comes back in the same instant as the editor's own buttons (while
+  Gimkit's Add panel is open, and while the menu's own panel is open). On a page where no such button is found, a plain
   **🧱 Build** button appears bottom-left instead; that one can be dragged.
 - What is typed in the box stays in the box: the editor's hotkeys do not see it. With the
   panel closed, or the caret outside it, keys go to the editor as always.

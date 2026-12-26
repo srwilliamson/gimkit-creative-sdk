@@ -14,7 +14,8 @@ After the files here change, press ↻ on the extension's card and reload the ed
 
 ## Use it
 
-1. Click `>_`, paste a script into the box (or click **Example**).
+1. Click `>_`: a panel slides in from the right, like the editor's own. Paste a script into
+   the box (or click **Example**). The cross, Escape or a click beside the panel closes it.
 2. **Check** lists mistakes with their line and adds up the map memory. It changes nothing.
 3. **Build** (or Ctrl+Enter) checks, builds, and saves the map. The log shows each step, and
    its last line says whether the map was saved.

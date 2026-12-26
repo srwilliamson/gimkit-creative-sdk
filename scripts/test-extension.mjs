@@ -279,7 +279,7 @@ try {
       const look = (el) => {
         const front = getComputedStyle(el.querySelector(".btn-front"));
         const edge = getComputedStyle(el.querySelector(".btn-edge"));
-        return [front.backgroundColor, front.padding, front.borderRadius, front.fontSize, front.lineHeight, front.color, front.transform, edge.backgroundColor, getComputedStyle(el.querySelector(".btn-shadow")).backgroundColor].join(" | ");
+        return [front.backgroundColor, front.paddingTop, front.paddingBottom, front.borderRadius, front.fontSize, front.lineHeight, front.color, front.transform, edge.backgroundColor, getComputedStyle(el.querySelector(".btn-shadow")).backgroundColor].join(" | ");
       };
       const i = mine.querySelector("i");
       return { add: box(add), mine: box(mine), sameLook: look(add) === look(mine), look: look(mine), wrap: mine.parentElement.className, icon: i.className, iconText: i.textContent, label: mine.getAttribute("aria-label"), floating: getComputedStyle(document.querySelector("#gkcBuilderButton")).display, mode: globalThis.__gkcBuilder.menu.mode };
@@ -290,7 +290,7 @@ try {
     const { c, p, errs } = await withBar('.fa-terminal::before{content:">"}');
     let m = await measure(p);
     ok(m.mode === "docked" && m.floating === "none", "the button is the copy beside the +, not the floating one", JSON.stringify({ mode: m.mode, floating: m.floating }));
-    ok(near(m.mine.top, m.add.top) && near(m.mine.height, m.add.height), "level with the + and as tall", JSON.stringify([m.mine, m.add]));
+    ok(near(m.mine.top, m.add.top) && near(m.mine.height, m.add.height) && near(m.mine.width, m.add.width), "level with the +, as tall and as wide", JSON.stringify([m.mine, m.add]));
     ok(near(m.add.left - m.mine.right, 8), "one gap (8 px) to its left", String(m.add.left - m.mine.right));
     ok(m.sameLook && m.wrap === "wrapX flex", "same colours, padding, corners, text size and resting lift as the +", m.look);
     ok(/\bfa-terminal\b/.test(m.icon) && !/fa-plus/.test(m.icon) && m.label === "Build from a script", "its icon is the terminal one of the page's icon font, its label says what it does", JSON.stringify([m.icon, m.label]));
@@ -300,26 +300,35 @@ try {
     await p.locator("#gkcBuilderDockButton").click();
     const panel = await p.locator("#gkcBuilderPanel").boundingBox();
     const clicks = await p.evaluate(() => window.__clicks);
-    ok(!!panel && panel.y >= m.mine.top + m.mine.height && panel.x + panel.width <= 1280 && panel.y + panel.height <= 800, "a click opens the panel below it, inside the window", JSON.stringify(panel));
+    await p.waitForTimeout(450); // the drawer slides in over 0.3 s
+    const drawn = await p.locator("#gkcBuilderPanel").boundingBox();
+    ok(!!panel && !!drawn && drawn.x === 1280 - 600 && drawn.y === 0 && drawn.width === 600 && drawn.height === 800, "a click opens the panel as a drawer on the right: 600 px wide, the window's full height", JSON.stringify(drawn));
+    ok(!(await p.locator("#gkcBuilderDockButton").isVisible()), "while the drawer is open the button is away, like the editor's own buttons");
     ok(clicks.add === 0 && clicks.page === 0, "the click is the menu's alone: the page and its + did not get it", JSON.stringify(clicks));
     // keys: with the panel open and the caret in the box they are the menu's; with the panel
     // closed again they are the editor's (the copy must not keep the keyboard)
     await p.keyboard.type("w");
     const typedInBox = await p.evaluate(() => [window.__keys.length, document.querySelector("#gkcBuilderInput").value.endsWith("w")]);
-    await p.locator("#gkcBuilderDockButton").click();
+    await p.keyboard.press("Escape"); // closes the drawer, as it closes the editor's
+    await p.waitForTimeout(450);
     await p.keyboard.press("w");
     await p.keyboard.press("Space");
-    const afterClose = await p.evaluate(() => ({ keys: window.__keys.join(","), panel: getComputedStyle(document.querySelector("#gkcBuilderPanel")).display, focus: document.activeElement && document.activeElement.id }));
+    const afterClose = await p.evaluate(() => ({ keys: window.__keys.join(","), panel: getComputedStyle(document.querySelector("#gkcBuilderDrawer")).display, focus: document.activeElement && document.activeElement.id }));
     ok(typedInBox[0] === 0 && typedInBox[1] && afterClose.keys === "w, " && afterClose.panel === "none" && afterClose.focus !== "gkcBuilderDockButton", "with the panel closed the editor gets its keys again (Space does not reopen the menu)", JSON.stringify([typedInBox, afterClose]));
     await p.locator("#gkcBuilderDockButton").click();
-    // the + goes away (the editor's own Add panel is open): with our panel open the button stays…
-    await p.evaluate(() => (document.querySelector("#bar").style.display = "none"));
-    await p.waitForTimeout(700);
-    ok(await p.locator("#gkcBuilderDockButton").isVisible(), "while our panel is open the button stays when the + goes away");
-    // …and with our panel closed it goes with the +, and comes back with it, wherever the + is then
-    await p.locator("#gkcBuilderDockButton").click();
-    await p.waitForTimeout(700);
-    ok(!(await p.locator("#gkcBuilderDockButton").isVisible()) && !(await p.locator("#gkcBuilderButton").isVisible()), "with our panel closed it goes away with the +");
+    // a click on the mask beside the drawer closes it, and the button is back
+    await p.mouse.click(200, 400);
+    await p.waitForTimeout(450);
+    ok(!(await p.locator("#gkcBuilderPanel").isVisible()) && (await p.locator("#gkcBuilderDockButton").isVisible()), "a click beside the drawer closes it and brings the button back");
+    // the + goes away (the editor's own Add panel is open): ours goes in the same frame, and comes back with it
+    const gone = await p.evaluate(
+      () =>
+        new Promise((resolve) => {
+          document.querySelector("#bar").style.display = "none";
+          requestAnimationFrame(() => resolve(getComputedStyle(document.querySelector("#gkcBuilderDock")).display));
+        }),
+    );
+    ok(gone === "none" && !(await p.locator("#gkcBuilderButton").isVisible()), "it goes away with the +, in the same frame", gone);
     await p.evaluate(() => {
       const bar = document.querySelector("#bar");
       bar.style.display = "flex";
