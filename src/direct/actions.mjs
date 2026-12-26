@@ -7,11 +7,11 @@
  * camera used to turn the script's screen positions into map coordinates, and the
  * property types declared by the script (for typing block code).
  */
-import { requireDevice, findDevice as catalogDevice, displayOptionValue, optionsOfKind, optionHidden, defaultOptions } from "../catalog.mjs";
+import { requireDevice, findDevice as catalogDevice, displayOptionValue, optionsOfKind, optionHidden, defaultOptions, requireOption, coerceOptionValue } from "../catalog.mjs";
 import { compileProgram, appendWorkspace, describeWorkspace, catalogBlockCap } from "../blockjson.mjs";
 import { parseProgram, retypeProgram } from "../blocks.mjs";
 import { newPropTypeState, stepPropTypes, resolvePropTypes } from "../proptypes.mjs";
-import { DirectError, resolveWireEnds, newDeviceId } from "./editor.mjs";
+import { DirectError, resolveWireEnds, newDeviceId, LITERAL_OPTION_TYPES } from "./editor.mjs";
 
 /** How far (map pixels) from a script position a device may sit and still be "the device there". */
 export const POSITION_TOLERANCE = 48;
@@ -240,7 +240,10 @@ function describeRead(spec, d, panel) {
     const base = label.replace(/ \(\d+\)$/, "");
     const twins = byLabel.get(base) || [];
     const o = twins.find((t) => !optionHidden(t, d.options)) || twins[0];
-    const atDefault = o && JSON.stringify(d.options[o.key]) === JSON.stringify(defaults[o.key]);
+    // (A stepped number comes back from the editor as plain floating point: 0.7 at step 0.1 is
+    // stored as 0.7000000000000001. That is the same setting.)
+    const alike = (x, y) => (typeof x === "number" && typeof y === "number" ? Math.abs(x - y) < 1e-9 : JSON.stringify(x) === JSON.stringify(y));
+    const atDefault = o && alike(d.options[o.key], defaults[o.key]);
     if (atDefault) same += 1;
     else changed.push(`  ${label} = ${value === "" ? '""' : value}`);
   }
@@ -678,7 +681,33 @@ export function describeDirect(a) {
   const at = Number.isFinite(a.x) ? ` at ${a.world ? "map" : "screen"} (${a.x}, ${a.y})` : "";
   // Options under the names the editor shows ("Trigger Delay"), not the stored keys ("triggerDelay").
   const shown = (o) => (Array.isArray(o) ? Object.fromEntries(o.map((e) => [e.display || e.label || e.option || e.key, e.value])) : optionChanges(o));
-  const opts = (o) => Object.entries(shown(o)).map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
+  // …with the values as the run stores them: an option that holds text (a channel, a message, a
+  // Text property's default) keeps the words as written — 007 stays "007", 001 stays "001".
+  const written = a.raw || (a.options && !Array.isArray(a.options) && a.options.raw) || (a.changes && a.changes.raw) || null;
+  const device = a.deviceType || KIND_TYPE[a.kind] ? catalogDevice(a.deviceType || KIND_TYPE[a.kind]) : null;
+  const opts = (o) => {
+    const values = device ? { ...defaultOptions(device) } : null;
+    return Object.entries(shown(o)).map(([k, v]) => {
+      let stored = v;
+      if (device && written && typeof written[k] === "string") {
+        try {
+          const option = requireOption(device, k, values);
+          if (LITERAL_OPTION_TYPES.has(option.type)) stored = written[k];
+          values[option.key] = coerceOptionValue(device, option, stored);
+        } catch {
+          /* reported by the check */
+        }
+      } else if (device) {
+        try {
+          const option = requireOption(device, k, values);
+          values[option.key] = coerceOptionValue(device, option, v);
+        } catch {
+          /* reported by the check */
+        }
+      }
+      return `${k} = ${JSON.stringify(stored)}`;
+    });
+  };
   // A configuring command that says where the device goes places it when it is not on the map yet.
   const how = saysWhere(a) ? `(placed${at} if it is not on the map yet, else updated)` : "(update)";
   switch (a.kind) {

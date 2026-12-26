@@ -384,6 +384,9 @@ export function findOptions(device, query, currentOptions = null) {
   const exactKey = device.options.filter((o) => o.key === raw);
   if (exactKey.length) return exactKey;
   const q = norm(raw);
+  // A name with no letter or digit the tables use (名前, ???) is no option's name — and must not
+  // count as the beginning of every one of them.
+  if (!q) return [];
   let hits = device.options.filter((o) => norm(o.label) === q);
   if (!hits.length) hits = device.options.filter((o) => norm(o.key) === q);
   if (!hits.length) {

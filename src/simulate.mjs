@@ -181,6 +181,7 @@ function written(e) {
 const kindOf = (v) => (v === undefined || v === null ? "an unset value" : typeof v === "number" ? "a number" : typeof v === "boolean" ? "a true/false value" : typeof v === "string" ? "text" : "a value that is not text");
 
 /** The events simulate() and play() understand, as a person writes them. */
+const EVENT_NAMES = ["start", "set", "press", "trigger", "fire", "pulse", "seconds", "advance"];
 const EVENT_FORMS = '{ start: true }, { press: "Button" }, { trigger: "Trigger" }, { fire: "channel" }, { set: ["property", value] } or { seconds: 2 }';
 
 /** What to say when the simulator is given something that is not the list of a script's commands. */
@@ -1225,6 +1226,14 @@ export class GkcSim {
   pulse(deviceName, input = null) {
     const d = this.lookup(deviceName);
     if (!d) return this.nobody("pulse", "device", deviceName);
+    if (d.type === "wireRepeater") {
+      // A wire ends at a repeater without naming an input, and the pulse goes straight on.
+      if (input) {
+        this.warn(`pulse: a Wire Repeater has no named inputs — leave "${input}" out (a wire simply ends at the repeater)`);
+        return this;
+      }
+      return this.event(`a wire pulse reaches ${who(d)}`, () => this.wireInput(d, undefined, "", "a wire pulse"));
+    }
     const conn = input ? findWire(d.spec, "in", input) : d.spec.wires.in[0];
     if (!conn) {
       const inputs = d.spec.wires.in.map((c) => `"${c.name}"`).join(", ") || "none";
@@ -1277,6 +1286,12 @@ export class GkcSim {
     for (const e of events) {
       if (!e) continue;
       if (!isRecord(e)) throw new Error(`simulate: unknown event ${typeof e === "string" ? `"${e}"` : "(not written in braces)"} — an event is written in braces: use ${EVENT_FORMS}`);
+      // One thing per event. A second name in the same braces would be dropped without a word.
+      const names = Object.keys(e).filter((k) => e[k] !== undefined);
+      const known = names.filter((k) => EVENT_NAMES.includes(k));
+      const strange = names.filter((k) => !EVENT_NAMES.includes(k));
+      if (known.length && strange.length) throw new Error(`simulate: an event says "${strange[0]}" next to "${known[0]}" — "${strange[0]}" is not something that can happen. Use ${EVENT_FORMS}`);
+      if (known.length > 1) throw new Error(`simulate: one thing per event — this one says ${known.map((k) => `"${k}"`).join(" and ")}. Write them one after the other: ${known.map((k) => `{ ${k}: … }`).join(", ")}`);
       if (e.start) this.start();
       else if (e.set !== undefined && e.set !== null) {
         if (Array.isArray(e.set) && e.set.length >= 1 && e.set.length <= 2) this.set(e.set[0], e.set[1]);
@@ -1810,6 +1825,16 @@ export class GkcSim {
   }
 
   /** `text = …`: what the device shows from now on. */
+  /**
+   * A statement whose whole value is a random letter of an EMPTY text: there is no such letter,
+   * the value is unset, and a sign shows "undefined" (measured). Joined to other text or inside
+   * text(…) or another text function it has a warning of its own; here it had none.
+   */
+  noLetter(expr, value, ctx) {
+    if (value !== undefined || !Array.isArray(expr) || expr[0] !== "randomchar") return;
+    this.warn(`${ctx.where}: ${written(expr)} is a random letter of an empty text — no letter at all: the value is unset, and a sign shows "undefined" (measured in a test game). Check that the text is not empty first`);
+  }
+
   showText(ctx, value) {
     const d = ctx.device;
     if (!SET_TEXT_DEVICES.has(d.type)) {
@@ -1855,9 +1880,12 @@ export class GkcSim {
         case "declare":
           ctx.vars.set(varKey(s.name), 0); // `var X` is compiled as "set X to 0"
           break;
-        case "setVar":
-          ctx.vars.set(varKey(s.name), this.evalExpr(s.expr, ctx));
+        case "setVar": {
+          const value = this.evalExpr(s.expr, ctx);
+          this.noLetter(s.expr, value, ctx);
+          ctx.vars.set(varKey(s.name), value);
           break;
+        }
         case "change": {
           // Blockly: X = (typeof X == "number" ? X : 0) + delta
           const cur = ctx.vars.get(varKey(s.name));
@@ -1875,9 +1903,12 @@ export class GkcSim {
           this.writeProp(s.prop, v, ctx.where);
           break;
         }
-        case "setText":
-          this.showText(ctx, this.evalExpr(s.expr, ctx));
+        case "setText": {
+          const value = this.evalExpr(s.expr, ctx);
+          this.noLetter(s.expr, value, ctx);
+          this.showText(ctx, value);
           break;
+        }
         case "broadcast":
           if (s.other) this.warn(`${ctx.where}: "other broadcast" runs as the other player — simulated as a normal broadcast`);
           this.broadcast(ctx, s.expr ? String(this.evalExpr(s.expr, ctx)) : String(s.channel));

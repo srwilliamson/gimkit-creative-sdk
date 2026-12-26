@@ -113,9 +113,11 @@ export function writtenValue(deviceType, label, value, raw, values = null) {
       return value;
     }
   }
-  const kinds = new Set();
-  for (const d of allDevices()) for (const o of findOptions(d, label)) kinds.add(o.type);
-  return kinds.size && [...kinds].every((t) => LITERAL_OPTION_TYPES.has(t)) ? raw[label] : value;
+  // Which device this is, is not known (it was on the map already): hand over the words as the
+  // script wrote them. A text box then gets exactly those words (01, 007, Yes), and the control
+  // of a switch, a list or a number box understands the words too — the direct driver keeps
+  // them the same way.
+  return raw[label];
 }
 
 /** A value as the script wrote it (No, 007), for a command's own line. */
