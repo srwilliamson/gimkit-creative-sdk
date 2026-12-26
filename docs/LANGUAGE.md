@@ -159,8 +159,12 @@ text "Hello" color #ff0000 at r0c0   # a comment after a command
   around the whole value: `"He said "hi""` is the text `He said "hi"`.
 - **A line break in a text:** in a `{ … }` body, a value in double quotes may go on over
   several lines — `Text = "Line one` on one line and `Line two"` on the next is a text
-  of two lines. A value in a body that opens with `"` and never closes it is reported
-  (`the quote that opens the value is never closed`).
+  of two lines. Nothing inside such a text is a comment or a brace (`"Tip # 1` keeps its
+  `# 1`). The text ends at the first `"` that is the last thing on its line (or before a `;`
+  or a comment); a pair of quote marks inside a line belongs to the text:
+  `"Line one` / `She said "hi""` is `Line one` and `She said "hi"`. A value in a body that
+  opens with `"` and never closes it is reported
+  (`the quote that opens the value is never closed`). Single quotes do not go over lines.
 - **Colours** are `#rrggbb` (`#ff0000`) or one of the names black, white, red, green, blue,
   yellow, orange, purple, pink, gray, cyan, magenta, brown.
 - **`none`** empties an option that may be empty (for example a Trigger's Max Triggers).

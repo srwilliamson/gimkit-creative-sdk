@@ -121,6 +121,45 @@ function closingQuote(text, i) {
   return -1;
 }
 
+/**
+ * In a { } body, a value in double quotes right after = or : may run over several lines, and
+ * may hold quote marks of its own ("She said "hi""). So it does not end at the next mark but
+ * at the first one that is the LAST THING OF ITS ENTRY: before a line end, a ";", a comment or
+ * the end of the body — and that is not the second of a pair on its line: in
+ *     Header Text = "Line one            Header Text = "Welcome
+ *     She said "hi""                       Content Text = He said "hi"
+ * the left value ends at its last mark (the two before it are a pair inside the text); on the
+ * right the two marks of the second line are a pair of their own, and the first value was
+ * never closed.
+ */
+const endsEntry = (text, from) => /^[^\S\n]*(?:;|\n|$|#(?:\s|$)|\/\/)/.test(text.slice(from));
+const afterEquals = (text, i) => /[=:][^\S\n]*$/.test(text.slice(Math.max(0, i - 12), i));
+
+/**
+ * Where the double-quoted value that opens at body[i] closes (see endsEntry), or -1.
+ * A forgotten closing quote must not take the NEXT option's value for its own end
+ * ({ A = "one; B = "two" }): a mark that opens another value, after this one's entry has run
+ * out (a ";" or a line end lies between), means this one was never closed.
+ */
+function closingValueQuote(body, i) {
+  let crossed = false;
+  let marks = 0; // on this line, after the opening one
+  for (let j = i + 1; j < body.length; j += 1) {
+    const c = body[j];
+    if (c === "\\") j += 1;
+    else if (c === "\n") {
+      crossed = true;
+      marks = 0;
+    } else if (c === ";") crossed = true;
+    else if (c === '"') {
+      marks += 1;
+      if (marks % 2 === 1 && endsEntry(body, j + 1)) return j;
+      if (crossed && afterEquals(body, j)) return -1;
+    }
+  }
+  return -1;
+}
+
 /** A value that opens a double quote and never closes it ("Welcome). A mark only at the end (5' 10") is a letter. */
 const unclosedQuote = (value) => /^"[^"]*$/.test(String(value).trim()) && String(value).trim().length > 1;
 
@@ -182,6 +221,94 @@ function stripLineComment(line, mode = "line") {
   return line;
 }
 
+/**
+ * One line of a command that is not block code: its comment cut off and its braces counted,
+ * like stripLineComment and braceDelta together — but knowing that a double-quoted VALUE in a
+ * { } body may run over several lines, and that nothing inside such a value is a comment or a
+ * brace. `depth` is how many { are open before this line; `valueOpen` whether such a value
+ * is open at its start. Returns { text, delta, valueOpen }.
+ */
+function scanCommandLine(line, depth, valueOpen) {
+  let delta = 0;
+  let i = 0;
+  // (The same rule as closingValueQuote: the last thing of its entry, and not the second of a pair on this line.)
+  const closeOnLine = (from) => {
+    let marks = 0;
+    for (let j = from; j < line.length; j += 1) {
+      if (line[j] === "\\") j += 1;
+      else if (line[j] === '"') {
+        marks += 1;
+        if (marks % 2 === 1 && /^\s*(?:;|\}|$|#(?:\s|$)|\/\/)/.test(line.slice(j + 1))) return j;
+      }
+    }
+    return -1;
+  };
+  if (valueOpen) {
+    // A line that is only "}" ends the body all the same: a forgotten closing quote must not
+    // take the rest of the file with it (the option's own check then says which quote is open).
+    if (/^\s*\}\s*$/.test(line)) return { text: line, delta: -1, valueOpen: false };
+    const close = closeOnLine(0);
+    if (close < 0) return { text: line, delta: 0, valueOpen: true };
+    i = close + 1;
+  }
+  let inStr = null;
+  for (; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inStr) {
+      if (ch === "\\") i += 1;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === "{") {
+      const close = line.indexOf("}", i);
+      if (close > i && PROP_REF_INNER.test(line.slice(i + 1, close))) {
+        i = close;
+        continue;
+      }
+    }
+    const fresh = i === 0 || /[\s;]/.test(line[i - 1]);
+    if (fresh && ch === "#") {
+      const spaced = i + 1 >= line.length || /\s/.test(line[i + 1]);
+      const startsLine = depth > 0 && !line.slice(0, i).trim();
+      if (spaced || startsLine) return { text: line.slice(0, i), delta, valueOpen: false };
+    }
+    if (fresh && ch === "/" && line[i + 1] === "/") return { text: line.slice(0, i), delta, valueOpen: false };
+    const inBody = depth + delta > 0;
+    if (inBody && ch === '"' && afterEquals(line, i) && !(i > 0 && /[\p{L}\p{N}]/u.test(line[i - 1]))) {
+      // A value in double quotes. It ends on this line at a mark that is the last thing of its entry…
+      const close = closeOnLine(i + 1);
+      if (close >= 0) {
+        i = close;
+        continue;
+      }
+      // …or it goes on in the next line — unless the marks on this line pair up with it ("a" b:
+      // the quoted part simply ends there, as it always did), or another option's value opens
+      // further on in the line ({ A = "one; B = "two" }: the first was never closed, which the
+      // option's own check reports; here the line just has to be read to its end).
+      let marks = 0;
+      let first = -1;
+      let crossed = false;
+      let another = false;
+      for (let j = i + 1; j < line.length && !another; j += 1) {
+        if (line[j] === "\\") j += 1;
+        else if (line[j] === ";") crossed = true;
+        else if (line[j] === '"') {
+          marks += 1;
+          if (first < 0) first = j;
+          if (crossed && afterEquals(line, j)) another = true;
+        }
+      }
+      if (!another && marks % 2 === 0) return { text: line, delta, valueOpen: true };
+      i = first;
+      continue;
+    }
+    if (opensQuote(line, i)) inStr = ch;
+    else if (ch === "{") delta += 1;
+    else if (ch === "}") delta -= 1;
+  }
+  return { text: line, delta, valueOpen: false };
+}
+
 /** Count `{` / `}` that are outside quotes and are not `{property}` references. */
 function braceDelta(line) {
   const stripped = line.replace(PROP_REF_RE, "");
@@ -210,16 +337,29 @@ function splitLines(src) {
   let depth = 0;
   let startLine = 0;
   let mode = "line";
+  let valueOpen = false; // a double-quoted value of a { } body is open across lines
+  let valueLine = 0;
   const lines = String(src).split(/\r?\n/);
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = stripLineComment(lines[idx], depth > 0 ? mode : "line");
+    // Block code has its own rules for # and quotes; every other command is read by scanCommandLine.
+    const blocks = depth > 0 ? mode === "blocks" : /^\s*blocks?\b/i.test(lines[idx]);
+    let line;
+    let delta;
+    if (blocks) {
+      line = stripLineComment(lines[idx], depth > 0 ? mode : "line");
+      delta = braceDelta(line);
+    } else {
+      const scan = scanCommandLine(lines[idx], depth, valueOpen);
+      if (scan.valueOpen && !valueOpen) valueLine = idx + 1;
+      ({ text: line, delta, valueOpen } = scan);
+    }
     if (depth === 0 && !line.trim()) continue;
     if (depth === 0) {
       startLine = idx + 1;
       mode = /^\s*blocks?\b/i.test(line) ? "blocks" : "options";
       cur = line;
     } else cur += `\n${line}`;
-    depth += braceDelta(line);
+    depth += delta;
     if (depth <= 0) {
       depth = 0;
       if (cur.trim()) out.push({ text: cur.trimEnd(), line: startLine });
@@ -227,6 +367,7 @@ function splitLines(src) {
     }
   }
   if (cur.trim()) {
+    if (depth > 0 && valueOpen) throw scriptError([{ line: valueLine, message: 'the quote that opens the value on this line is never closed — end the text with another " (a text in double quotes may run over several lines, but it has to end)' }]);
     if (depth > 0) throw scriptError([{ line: startLine, message: 'unclosed "{" — the { on this line is never closed. Put a } on a line of its own after the last line that belongs inside' }]);
     out.push({ text: cur.trimEnd(), line: startLine });
   }
@@ -324,6 +465,13 @@ function parseDeviceName(rest, line) {
   // A quoted name followed by something else: the quotes are fine, the rest is not understood.
   const quoted = rest.match(/^("[^"]+"|'[^']+')\s*(\S[\s\S]*)$/);
   if (quoted) throw new Error(`Cannot parse place command: "${line}" — did not understand "${quoted[2]}" after the name ${quoted[1]}; expected: place <device type> "Name" at <pos>  (a position is ${POSITION_WORDS})`);
+  // A name whose quote is never closed:  place trigger "Gate at r0c0
+  const open = rest.match(/^(["'])([^"']*)$/);
+  if (open) {
+    const at = open[2].match(new RegExp(`^(.*?)\\s+at\\s+(${COORDS}|\\S.*)$`, "i"));
+    const name = (at ? at[1] : open[2]).trim() || "Name";
+    throw new Error(`Cannot parse place command: "${line}" — the quote that opens the name is never closed; end it with another ${open[1]}, for example: place trigger ${open[1]}${name}${open[1]} at ${at ? at[2] : "r0c0"}`);
+  }
   throw new Error(`Cannot parse place command: "${line}" — a device name with spaces must be quoted, e.g. place trigger "${rest}" at r0c0`);
 }
 
@@ -411,11 +559,23 @@ function parseDeviceOptions(rest, deviceKind, line) {
  * own end and swallow that option without a word.
  */
 function quoteOpensHere(body, i) {
+  return quoteCloseHere(body, i) >= 0;
+}
+
+/** Where the quoted text that opens at body[i] closes, or -1 when that mark opens none (see quoteOpensHere). */
+function quoteCloseHere(body, i) {
+  const ch = body[i];
+  if (ch !== '"' && ch !== "'") return -1;
+  // A value in double quotes: up to the mark that ends its entry, also over several lines.
+  if (ch === '"' && afterEquals(body, i) && !(i > 0 && /[\p{L}\p{N}]/u.test(body[i - 1]))) {
+    const whole = closingValueQuote(body, i);
+    if (whole >= 0) return whole;
+  }
   const close = closingQuote(body, i);
-  if (close < 0) return false;
-  if (!/[;\n]/.test(body.slice(i + 1, close))) return true;
+  if (close < 0) return -1;
+  if (!/[;\n]/.test(body.slice(i + 1, close))) return close;
   const rest = body.slice(close + 1).match(/^[^\S\n]*(?:(?:#\s|\/\/).*)?(?=[;\n]|$)/);
-  return !!rest;
+  return rest ? close : -1;
 }
 
 function splitEntries(body) {
@@ -423,7 +583,6 @@ function splitEntries(body) {
   let cur = "";
   let curLine = 0;
   let lineNo = 0;
-  let inStr = null;
   const add = (ch) => {
     if (!cur.trim() && ch.trim()) curLine = lineNo;
     cur += ch;
@@ -434,16 +593,14 @@ function splitEntries(body) {
   };
   for (let i = 0; i < body.length; i += 1) {
     const ch = body[i];
-    if (inStr) {
-      add(ch);
-      if (ch === "\\" && i + 1 < body.length) add(body[++i]);
-      else if (ch === inStr) inStr = null;
-      if (ch === "\n") lineNo += 1;
-      continue;
-    }
-    if (quoteOpensHere(body, i)) {
-      inStr = ch;
-      add(ch);
+    const close = quoteCloseHere(body, i);
+    if (close >= 0) {
+      // The quoted text whole, with whatever is in it (line ends, ";", quote marks of its own).
+      for (let j = i; j <= close; j += 1) {
+        add(body[j]);
+        if (body[j] === "\n") lineNo += 1;
+      }
+      i = close;
     } else if (ch === "\n" || ch === ";") {
       end();
       if (ch === "\n") lineNo += 1;
@@ -464,13 +621,20 @@ function parseOptionsBody(body, line, lineBase = 0) {
   const raw = {};
   Object.defineProperty(changes, "raw", { value: raw, enumerable: false });
   let openSingle = null;
-  for (const entry of splitEntries(body)) {
+  const entries = splitEntries(body);
+  const isOption = (text) => /^("[^"]+"|'[^']+'|[^=:"']+?)\s*[=:]\s*([\s\S]+)$/.test(text);
+  for (const [at, entry] of entries.entries()) {
     const offset = lineBase + entry.line;
     // On the command's own line the command is quoted; on a later line the entry IS that line.
     const inLine = offset === 0 ? ` in "${line}"` : "";
     const m = entry.text.match(/^("[^"]+"|'[^']+'|[^=:"']+?)\s*[=:]\s*([\s\S]+)$/);
-    if (!m && openSingle && /'\s*$/.test(entry.text)) {
-      throw lineError(`Cannot parse option "${openSingle.text}" — a text that goes over several lines is written in double quotes: ${openSingle.label} = "${openSingle.value.replace(/^'/, "")} … ${entry.text.replace(/'\s*$/, "")}"`, openSingle.offset);
+    if (!m && openSingle) {
+      // The lines after a value that opened a single quote, up to the one that closes it: its other lines.
+      let last = at;
+      while (last < entries.length && !isOption(entries[last].text) && !/'\s*$/.test(entries[last].text)) last += 1;
+      if (last < entries.length && /'\s*$/.test(entries[last].text) && !isOption(entries[last].text)) {
+        throw lineError(`Cannot parse option "${openSingle.text}" — a text that goes over several lines is written in double quotes: ${openSingle.label} = "${openSingle.value.replace(/^'/, "")} … ${entries[last].text.replace(/'\s*$/, "")}"`, openSingle.offset);
+      }
     }
     if (!m) throw lineError(`Cannot parse option "${entry.text}"${inLine} — expected: Label = value`, offset);
     // A value that opens a single quote and does not close it on its line ('Tis the season is fine;
