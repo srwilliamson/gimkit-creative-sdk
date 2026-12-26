@@ -21,7 +21,7 @@ import { group, test, assert } from "./harness.mjs";
 import { envNumber, CONFIG } from "../src/editor/config.mjs";
 import { rotateLogIfLarge } from "../src/editor/configure-log.mjs";
 import { GKC, parseMapId } from "../src/editor/gkc-knowledge.mjs";
-import { chooseDeviceResult, isDeviceResult, waitUntil } from "../src/editor/editor-actions.mjs";
+import { chooseDeviceResult, isDeviceResult, waitUntil, dismissDevicePanel } from "../src/editor/editor-actions.mjs";
 import { headingsFit } from "../src/editor/device-editor.mjs";
 import { findDevice as findCatalogDevice } from "../src/catalog.mjs";
 import { cdpEndpoint } from "../src/editor/browser-launch.mjs";
@@ -35,6 +35,7 @@ import {
   channelFailure,
   textFailure,
   clickAllOptionsTab,
+  readPropertyPanel,
   configureTextLabel,
   configureTriggerChannel,
   configureButtonChannel,
@@ -1264,7 +1265,7 @@ group("ui: set, skip and re-check on a scripted device panel");
 function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null } = {}) {
   const FIELD = { x: 1200, y: 300 };
   const HEADER = { x: 1150, y: 280 };
-  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [] };
+  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [], looks: 0 };
   const plan = [...openPlan];
   const close = () => {
     if (!s.open) return;
@@ -1312,6 +1313,11 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
       }
       if (arg && typeof arg === "object" && "wantKind" in arg) return s.open ? { ...field(), isSelect: true, header: "When receiving on channel" } : { ok: false, reason: "no-sidebar" };
       if (typeof arg === "number") return s.open; // "is a device panel with a box open"
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) {
+        // "What is open that an Escape would close": asked before every Escape.
+        s.looks += 1;
+        return { modal: false, deviceDetailOpen: s.open };
+      }
       if (src.includes("pieces placed")) return false;
       if (src.includes("deviceDetailOpen")) return { addOpen: false, devicesOpen: false, deviceDetailOpen: s.open };
       if (src.includes("window.innerWidth")) {
@@ -1476,6 +1482,109 @@ test("place on a spot that already has a device still sets its options (a re-run
   const f = await executeAction(failing, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
   assert.equal(f.ok, false);
   assert.match(f.detail, /^the device was already there, but option-Trigger Delay:option-not-persisted/);
+});
+
+// ------------------------------------------------------------------ fewer looks at the page
+group("ui: closing a panel and finding the Property sidebar cost fewer looks at the page");
+
+test("closing a panel asks the page once per round what is open (it was two page scripts)", async () => {
+  const page = devicePanelPage({ saved: "2" });
+  await dismissDevicePanel(page);
+  assert.deepEqual([page.state.looks, page.state.keys.length], [1, 0], "nothing open: one look, no Escape");
+
+  await page.mouse.click(400, 300);
+  assert.equal(page.state.open, true);
+  page.state.looks = 0;
+  await dismissDevicePanel(page);
+  assert.equal(page.state.open, false);
+  assert.deepEqual(page.state.keys, ["Escape"]);
+  assert.equal(page.state.looks, 2, "one look that finds the panel, one after the Escape that finds it gone");
+});
+
+test("opening a device closes what is open once, not twice in a row", async () => {
+  const page = devicePanelPage({ saved: "2" });
+  const r = await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 });
+  assert.equal(r.unchanged, true);
+  // One look before the click that opens the device, two around the Escape that closes it.
+  assert.equal(page.state.looks, 3, "the open used to be preceded by the same closing check twice");
+});
+
+/** A page whose document holds the given elements; counts how often each element's text is read. */
+function sidebarSearchPage(elements) {
+  const reads = new Map();
+  const located = [];
+  const made = elements.map((e) => {
+    const node = {
+      name: e.name,
+      attrs: {},
+      getBoundingClientRect: () => ({ left: e.left, x: e.left, top: e.top ?? 0, y: e.top ?? 0, width: e.width, height: e.height }),
+      setAttribute(k, v) {
+        node.attrs[k] = v;
+      },
+      removeAttribute(k) {
+        delete node.attrs[k];
+      },
+    };
+    Object.defineProperty(node, "innerText", {
+      get() {
+        reads.set(e.name, (reads.get(e.name) || 0) + 1);
+        return e.text;
+      },
+    });
+    return node;
+  });
+  const document = {
+    querySelectorAll: (sel) => (sel === "div, aside, section" ? made : made.filter((n) => "data-gkc-device-panel" in n.attrs)),
+    querySelector: () => null, // the fields inside the sidebar are not part of this test
+  };
+  return {
+    reads,
+    located,
+    nodes: made,
+    evaluate: (fn, arg) => runAsPageScript(fn, arg, { document, innerWidth: 1500, innerHeight: 900 }),
+    locator: (sel) => (located.push(sel), { sel }),
+  };
+}
+const PROPERTY_TEXT = "Property Name\nscore\nProperty Type\nNumber\nDefault Value\n0\nProperty Scope\nglobal";
+
+test("the Property sidebar is found by place and size first: the text of the rest of the page is not read", async () => {
+  const page = sidebarSearchPage([
+    { name: "whole page", left: 0, width: 1500, height: 900, text: `Map\n${PROPERTY_TEXT}` },
+    { name: "map", left: 0, width: 780, height: 900, text: "Map" },
+    { name: "right column", left: 1100, width: 400, height: 900, text: PROPERTY_TEXT },
+    { name: "sidebar", left: 1120, width: 360, height: 640, text: PROPERTY_TEXT },
+    { name: "one row", left: 1130, width: 340, height: 60, text: "Property Name\nscore" },
+    { name: "too wide", left: 700, width: 800, height: 700, text: PROPERTY_TEXT },
+    { name: "another panel", left: 1120, width: 360, height: 500, text: "Trigger Delay\nVisible In-Game" },
+  ]);
+  const r = await readPropertyPanel(page);
+  assert.equal(r.ok, false, "the fake sidebar has no fields to read — only the search is under test");
+  const tagged = page.nodes.filter((n) => n.attrs["data-gkc-device-panel"] === "1").map((n) => n.name);
+  assert.deepEqual(tagged, ["sidebar"], "the smallest element that fits and names the three Property settings");
+  assert.deepEqual(Object.fromEntries(page.reads), { "right column": 1, sidebar: 1, "another panel": 1 }, "text is read only where place and size fit, and once per search");
+});
+
+test("reading a Property panel searches for the sidebar once (it was twice), and not at all past a missing one", async () => {
+  const counts = { search: 0, fields: 0 };
+  const page = (found) => ({
+    async evaluate(fn) {
+      const src = String(fn);
+      if (src.includes("data-gkc-device-panel]")) {
+        counts.search += 1;
+        return found ? { found: true, x: 1120, y: 80, w: 360, h: 640 } : { found: false };
+      }
+      if (src.includes("data-gkc-name-input")) {
+        counts.fields += 1;
+        return { ok: true, hasName: true, hasDefault: true, name: "score", type: "Number", value: "3", scope: "global" };
+      }
+      throw unexpectedScript(fn);
+    },
+    locator: () => ({}),
+  });
+  assert.deepEqual(await readPropertyPanel(page(true)), { ok: true, name: "score", type: "Number", value: "3", scope: "global", channel: "" });
+  assert.deepEqual(counts, { search: 1, fields: 1 });
+  assert.deepEqual(await readPropertyPanel(page(false)), { ok: false });
+  assert.deepEqual(counts, { search: 2, fields: 1 }, "no sidebar: its fields are not read (the tags of an earlier panel could still be around)");
 });
 
 // ------------------------------------------------------------------ probe

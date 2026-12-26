@@ -141,17 +141,24 @@ export async function readAddPanelState(page) {
   });
 }
 
-/** True while a block-code editor (Blockly modal, "N/75 pieces placed") is open. */
-async function blockEditorOpen(page) {
-  return page
-    .evaluate(() => {
-      const inj = [...document.querySelectorAll(".injectionDiv")].some((d) => {
-        const r = d.getBoundingClientRect();
-        return r.width > 50 && r.height > 50;
-      });
-      return inj || /\d+\s*\/\s*\d+\s*pieces placed/i.test(document.body?.innerText || "");
-    })
-    .catch(() => false);
+/**
+ * What is open that an Escape would close, read in ONE look at the page:
+ *   modal             a block-code editor (Blockly modal, "N/75 pieces placed")
+ *   deviceDetailOpen  a device panel (the same test readAddPanelState makes)
+ * These used to be two page scripts, each reading the whole page text, run before every
+ * Escape and once more after it. The tests themselves are unchanged.
+ */
+async function readOpenLayers(page) {
+  return page.evaluate(() => {
+    const inj = [...document.querySelectorAll(".injectionDiv")].some((d) => {
+      const r = d.getBoundingClientRect();
+      return r.width > 50 && r.height > 50;
+    });
+    const text = document.body?.innerText || "";
+    const modal = inj || /\d+\s*\/\s*\d+\s*pieces placed/i.test(text);
+    const deviceDetailOpen = /all options|blocks|when triggered|property name/i.test(text.slice(0, 4500));
+    return { modal, deviceDetailOpen };
+  });
 }
 
 /**
@@ -162,9 +169,8 @@ async function blockEditorOpen(page) {
  */
 export async function dismissDevicePanel(page) {
   for (let i = 0; i < 3; i += 1) {
-    const modal = await blockEditorOpen(page);
-    const state = modal ? null : await readAddPanelState(page);
-    if (!modal && !state.deviceDetailOpen) return;
+    const { modal, deviceDetailOpen } = await readOpenLayers(page);
+    if (!modal && !deviceDetailOpen) return;
     await page.keyboard.press("Escape").catch(() => {});
     await page.waitForTimeout(modal ? 500 : 250);
   }

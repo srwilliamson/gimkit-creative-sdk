@@ -314,7 +314,7 @@ function itemFor(a) {
 
 /** True when clicking (x,y) opens any device sidebar. Always leaves the panel closed. */
 export async function deviceExistsAt(page, x, y) {
-  await dismissDevicePanel(page);
+  // openDeviceAt closes whatever is open before it clicks.
   const opened = await openDeviceAt(page, x, y, { anyDevice: true });
   await dismissDevicePanel(page);
   return opened;
@@ -444,7 +444,6 @@ const executors = {
   },
 
   async read(page, a) {
-    await dismissDevicePanel(page);
     // By clicking, only a Property's panel can be read back (its name, type, default, scope).
     const notProperty = `no Property opened at (${a.x},${a.y}) — the click driver can only read Property devices; the direct driver (run without --ui) reads any device`;
     if (!(await openDeviceAt(page, a.x, a.y))) return { ok: false, detail: `no-panel: ${notProperty}` };

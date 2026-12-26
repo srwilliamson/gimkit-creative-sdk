@@ -22,12 +22,14 @@ async function getDevicePanel(page, { silent = false } = {}) {
     let best = null;
     let bestArea = Infinity;
     for (const el of document.querySelectorAll("div, aside, section")) {
-      const t = el.innerText || "";
-      if (!/property name/i.test(t) || !/property type/i.test(t) || !/default value/i.test(t)) continue;
+      // Size and place first: reading an element's text is the costly part, and nearly every
+      // element on the page is ruled out by where it is. (Same tests as before, other order.)
       const r = el.getBoundingClientRect();
       if (r.left < vpW * 0.4) continue;
       if (r.width < 140 || r.width > 640) continue;
       if (r.height < 120 || r.height > 960) continue;
+      const t = el.innerText || "";
+      if (!/property name/i.test(t) || !/property type/i.test(t) || !/default value/i.test(t)) continue;
       const area = r.width * r.height;
       if (area < bestArea) {
         bestArea = area;
@@ -131,9 +133,14 @@ async function tagPropertyFieldInputs(page) {
   });
 }
 
-/** Instant DOM read — uses tagged fields so default never reads as property name. */
-async function readPanelFields(page) {
-  await getDevicePanel(page, { silent: true });
+/**
+ * Instant DOM read — uses tagged fields so default never reads as property name.
+ * `mustFind`: answer { ok: false } when no Property sidebar is found now (without it, the
+ * fields of the sidebar tagged last are read, as before).
+ */
+async function readPanelFields(page, { mustFind = false } = {}) {
+  const panel = await getDevicePanel(page, { silent: true });
+  if (mustFind && !panel) return { ok: false };
   const tagged = await tagPropertyFieldInputs(page);
   if (!tagged.ok) return { ok: false };
   return { ok: true, name: tagged.name, type: tagged.type, value: tagged.value, scope: tagged.scope };
@@ -433,9 +440,8 @@ async function setLabeledSelect(page, panel, labelText, optionText, idxOverride 
 }
 
 async function readPropertyPanel(page) {
-  const panel = await getDevicePanel(page, { silent: true });
-  if (!panel) return { ok: false };
-  const fields = await readPanelFields(page);
+  // One search for the sidebar, not two: readPanelFields looks for it itself.
+  const fields = await readPanelFields(page, { mustFind: true });
   if (!fields.ok) return { ok: false };
   return { ...fields, channel: "" };
 }
@@ -444,10 +450,11 @@ async function isDevicePanelOpen(page) {
   return page.evaluate(() => {
     const vpW = innerWidth;
     for (const el of document.querySelectorAll("div, aside, section")) {
-      const t = el.innerText || "";
-      if (!/property name/i.test(t) || !/property type/i.test(t)) continue;
+      // Size and place first, the element's text only for what is left (same tests, other order).
       const r = el.getBoundingClientRect();
       if (r.left < vpW * 0.38 || r.width < 120 || r.height < 100) continue;
+      const t = el.innerText || "";
+      if (!/property name/i.test(t) || !/property type/i.test(t)) continue;
       return true;
     }
     const body = document.body?.innerText?.slice(0, 2500) || "";
@@ -531,8 +538,7 @@ function* spiralOffsets(maxRadius = 72, step = 12) {
 }
 
 async function readOpenedPanelName(page) {
-  await getDevicePanel(page, { silent: true });
-  const fields = await readPanelFields(page);
+  const fields = await readPanelFields(page); // finds the sidebar itself
   return (fields.name || "").toLowerCase().trim();
 }
 
@@ -548,7 +554,7 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
   const { x: baseX, y: baseY } = anchor;
   const want = (label || "").toLowerCase();
 
-  await dismissDevicePanel(page);
+  // (openDeviceAt closes whatever is open before it clicks.)
   if (await openDeviceAt(page, baseX, baseY)) {
     await clickAllOptionsTab(page);
     // A Property panel has no "All Options" tab, so nothing above waits for one any more
@@ -694,8 +700,8 @@ export async function openDeviceAt(page, x, y, { anyDevice = false } = {}) {
  */
 export async function openDeviceForItem(page, item) {
   const label = item.name || item.label;
-  await dismissDevicePanel(page);
 
+  // (openDeviceAt closes whatever is open before it clicks.)
   const anyDevice = item.type !== "property";
   const { x, y } = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, x, y, { anyDevice }))) return { ok: false, method: "no-panel" };
@@ -1089,7 +1095,7 @@ async function fillChannelField(page, channel, kind) {
  * "it has no channel", and must never count as saved.
  */
 async function reopenAndReadChannel(page, item, kind) {
-  await dismissDevicePanel(page);
+  // The caller has just closed the panel, and openDeviceAt checks that once more.
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return null;
   await clickAllOptionsTab(page);
@@ -1179,7 +1185,7 @@ export async function configurePropertyDevice(
 
 /** Reopen device by coords and read its property panel (true persistence check). */
 async function reopenAndReadProperty(page, item, propertyType = "Number") {
-  await dismissDevicePanel(page);
+  // The caller has just closed the panel, and openDeviceAt checks that once more.
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y))) return null;
   await page.waitForTimeout(200);
