@@ -9,7 +9,7 @@
  */
 import { dismissDevicePanel, waitUntil } from "./editor-actions.mjs";
 import { cfgLog } from "./configure-log.mjs";
-import { openDeviceForItem, openDeviceAt, showAllOptionsTab, locateSteady, readsLikeEmpty, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
+import { openDeviceForItem, openDeviceAt, showAllOptionsTab, locateSteady, readsLikeEmpty, pickDropdownOption, isAnyDevicePanelOpen, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
 
 const TRUE_WORDS = ["Yes", "True", "On", "Enabled", "Show", "Visible"];
 const FALSE_WORDS = ["No", "False", "Off", "Disabled", "Hide", "Hidden"];
@@ -277,13 +277,29 @@ async function driveOptionField(page, field, value) {
 /**
  * Set one option on the device at item.configureAt. `labelPattern` is a regex source
  * (case-insensitive). Reopens the device to verify persistence. Never throws.
+ *
+ * Several settings of one device follow each other (a channel and its options, an
+ * options { … } command). Each used to close the panel after its re-check, and the next
+ * opened the same device again. The panel a re-check has just read from is a freshly opened
+ * one that nothing was written into — exactly what the next setting would open — so it can
+ * be handed on:
+ *   panelOpen  the device's panel is open and untouched since it was opened (the step before
+ *              left it so): the first try works in it instead of closing and reopening
+ *   keepOpen   when this setting ends at such a panel (its re-check passed, or the value was
+ *              there already), leave it open and say so: { …, open: true }
+ * Every value is still written in a panel session of its own, closed after it, and read
+ * back from a panel opened afresh.
  */
-export async function setDeviceOption(page, item, { label, labelPattern, value }) {
+export async function setDeviceOption(page, item, { label, labelPattern, value }, { panelOpen = false, keepOpen = false } = {}) {
   const pattern = labelPattern || String(label).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   cfgLog(`========== Option "${item.name}" [${label || pattern}] = ${JSON.stringify(value)} ==========`);
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const opened = await openDeviceForItem(page, item);
-    if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
+    // (Is the panel that was handed on really still there? If not: open the device, as always.)
+    const handedOn = attempt === 1 && panelOpen && (await isAnyDevicePanelOpen(page));
+    if (!handedOn) {
+      const opened = await openDeviceForItem(page, item);
+      if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
+    }
     await showAllOptionsTab(page);
     // (300 ms stood here.) The option's control, until it stands at the same place on two looks
     // in a row. "Already as wanted" is not concluded early from an empty box or a switch that is off.
@@ -301,9 +317,9 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
     // Already as wanted: what a freshly opened device shows is what Gimkit has saved, so
     // there is nothing to write and nothing a second open could add.
     if (optionShows(value, field.current, field.kind)) {
-      await dismissDevicePanel(page);
+      if (!keepOpen) await dismissDevicePanel(page);
       cfgLog(`  [option] already ${JSON.stringify(value)} — nothing to write`);
-      return { ok: true, read: field.current, label: field.label, kind: field.kind, unchanged: true };
+      return { ok: true, read: field.current, label: field.label, kind: field.kind, unchanged: true, ...(keepOpen ? { open: true } : {}) };
     }
     const immediate = await driveOptionField(page, field, value);
     await dismissDevicePanel(page);
@@ -329,10 +345,12 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
         { timeout: 250 },
       );
     }
-    await dismissDevicePanel(page);
     const ok = read !== null && optionShows(value, read, kind);
+    // Saved, and the panel it was read from is wanted by the next setting: it stays open.
+    const handOn = ok && keepOpen;
+    if (!handOn) await dismissDevicePanel(page);
     cfgLog(`  [option] want=${JSON.stringify(value)} immediate="${immediate}" readBack=${read === null ? "(could not reopen)" : `"${read}"`} ok=${ok} attempt=${attempt}`);
-    if (ok) return { ok: true, read, label: field.label, kind: field.kind };
+    if (ok) return { ok: true, read, label: field.label, kind: field.kind, ...(handOn ? { open: true } : {}) };
     if (attempt === 2) return { ok: false, reason: optionFailure(value, read), read: read ?? "", label: field.label, kind: field.kind };
   }
   return { ok: false, reason: "option-not-persisted" };

@@ -312,11 +312,15 @@ function itemFor(a) {
   };
 }
 
-/** True when clicking (x,y) opens any device sidebar. Always leaves the panel closed. */
-export async function deviceExistsAt(page, x, y) {
+/**
+ * True when clicking (x,y) opens any device sidebar. Leaves the panel closed — unless
+ * `keepOpen` is set and a panel did open: then it stays open for the options that follow
+ * (it is a freshly opened panel nothing was written into; see setDeviceOption).
+ */
+export async function deviceExistsAt(page, x, y, { keepOpen = false } = {}) {
   // openDeviceAt closes whatever is open before it clicks.
   const opened = await openDeviceAt(page, x, y, { anyDevice: true });
-  await dismissDevicePanel(page);
+  if (!(keepOpen && opened)) await dismissDevicePanel(page);
   return opened;
 }
 
@@ -333,15 +337,27 @@ export function optionProblem(r, label) {
   return `${r.reason}${seen}`;
 }
 
+/** The options an action sets on its device, as a list (see optionList). */
+const optionsOf = (a) => optionList(a.options, a.raw, a.deviceType || KIND_TYPE[a.kind] || null);
+
 /**
  * Apply `a.options` one by one; stop at the first failure. Works for both ways options are
  * written (see optionList). The device is opened as "any device", not as a Property.
+ *
+ * `panelOpen`: the step before left the device's panel open, freshly opened and untouched.
+ * Each option likewise hands the panel of its re-check on to the next one, so the same device
+ * is not closed and opened again between two settings (see setDeviceOption).
  */
-async function applyOptions(page, a) {
+async function applyOptions(page, a, { panelOpen = false } = {}) {
   const applied = [];
   const item = itemFor(a.kind in OPENS_AS ? a : { ...a, kind: "option" });
-  for (const o of optionList(a.options, a.raw, a.deviceType || KIND_TYPE[a.kind] || null)) {
-    const r = await setDeviceOption(page, item, { label: o.label, labelPattern: o.labelPattern, value: o.value });
+  const list = optionsOf(a);
+  let open = panelOpen;
+  if (open && !list.length) await dismissDevicePanel(page); // nothing to hand it to
+  for (let i = 0; i < list.length; i += 1) {
+    const o = list[i];
+    const r = await setDeviceOption(page, item, { label: o.label, labelPattern: o.labelPattern, value: o.value }, { panelOpen: open, keepOpen: i < list.length - 1 });
+    open = !!r.open;
     applied.push({ key: o.key, ok: r.ok, read: r.read, label: r.label });
     if (!r.ok) return { ok: false, detail: `option-${o.key}:${optionProblem(r, o.label)}`, options: applied };
   }
@@ -356,19 +372,21 @@ const executors = {
   },
 
   async place(page, a) {
+    // Options follow: the panel the check opens is handed on to them instead of being closed and opened again.
+    const keepOpen = optionsOf(a).length > 0;
     // Placing on top of an existing device is a common re-run mistake: detect it first.
-    const already = await deviceExistsAt(page, a.x, a.y);
+    const already = await deviceExistsAt(page, a.x, a.y, { keepOpen });
     const warnings = already ? [`a device is already at (${a.x},${a.y}); clicks cannot tell whether it is a ${a.deviceType} — the direct driver checks this`] : [];
     if (!already) {
       const picked = await placeOneDevice(page, a.deviceType, a.x, a.y);
       if (!picked) return { ok: false, detail: `device-type-not-found:${a.deviceType}` };
       await page.waitForTimeout(300);
-      const present = await deviceExistsAt(page, a.x, a.y);
+      const present = await deviceExistsAt(page, a.x, a.y, { keepOpen });
       if (!present) return { ok: false, x: a.x, y: a.y, detail: "placed-but-not-found-at-position" };
     }
     // The options are set either way. A re-run used to report "already-present" and skip
     // them, so options that failed the first time were never set at all.
-    const o = await applyOptions(page, a);
+    const o = await applyOptions(page, a, { panelOpen: keepOpen });
     const where = already ? "the device was already there" : "placed";
     if (!o.ok) return { ok: false, x: a.x, y: a.y, detail: `${where}, but ${o.detail}`, options: o.options, warnings };
     return { ok: true, x: a.x, y: a.y, detail: already ? "already-present" : null, ...(o.options.length ? { options: o.options } : {}), ...(warnings.length ? { warnings } : {}) };
@@ -383,31 +401,35 @@ const executors = {
   },
 
   async button(page, a) {
-    const r = await configureButtonChannel(page, itemFor(a), a.channel);
+    const r = await configureButtonChannel(page, itemFor(a), a.channel, { keepOpen: optionsOf(a).length > 0 });
     if (!r.ok) return { ok: false, detail: r.reason || null, read: r.read };
-    const o = await applyOptions(page, a);
+    const o = await applyOptions(page, a, { panelOpen: !!r.open });
     return { ok: o.ok, detail: o.detail || null, read: r.read, options: o.options };
   },
 
   async trigger(page, a) {
-    const r = await configureTriggerChannel(page, itemFor(a), a.channel);
+    const r = await configureTriggerChannel(page, itemFor(a), a.channel, { keepOpen: optionsOf(a).length > 0 });
     if (!r.ok) return { ok: false, detail: r.reason || null, read: r.read };
-    const o = await applyOptions(page, a);
+    const o = await applyOptions(page, a, { panelOpen: !!r.open });
     return { ok: o.ok, detail: o.detail || null, read: r.read, options: o.options };
   },
 
   async text(page, a) {
-    const r = await configureTextLabel(page, itemFor(a), a.text);
+    const r = await configureTextLabel(page, itemFor(a), a.text, { keepOpen: optionsOf(a).length > 0 });
     if (!r.ok) return { ok: false, detail: r.reason || null, read: r.read };
-    const o = await applyOptions(page, a);
+    const o = await applyOptions(page, a, { panelOpen: !!r.open });
     return { ok: o.ok, detail: o.detail || null, read: r.read, options: o.options };
   },
 
   async option(page, a) {
     if (a.changes) {
       const done = [];
-      for (const { label, value } of optionList(a.changes, a.raw, a.deviceType || null)) {
-        const r = await setDeviceOption(page, itemFor(a), { label, value });
+      const changes = optionList(a.changes, a.raw, a.deviceType || null);
+      let open = false; // the panel of one setting's re-check is handed on to the next (see setDeviceOption)
+      for (let i = 0; i < changes.length; i += 1) {
+        const { label, value } = changes[i];
+        const r = await setDeviceOption(page, itemFor(a), { label, value }, { panelOpen: open, keepOpen: i < changes.length - 1 });
+        open = !!r.open;
         done.push(`${r.label || label} = ${r.read}`);
         if (!r.ok) return { ok: false, detail: `${label}: ${optionProblem(r, label)}`, read: done.join("; ") };
       }

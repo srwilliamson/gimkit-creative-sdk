@@ -2021,6 +2021,203 @@ test("place on a spot that already has a device still sets its options (a re-run
   assert.match(f.detail, /^the device was already there, but option-Trigger Delay:option-not-persisted/);
 });
 
+// ------------------------------------------------------------------ several settings of one device
+group("ui: several settings of one device: the panel of one re-check is the panel the next setting works in");
+
+/**
+ * A fake device at (400,300) with several boxes: a channel (committed by a click on its
+ * label), a Text content box, and options that are plain boxes (committed with Tab) or
+ * switches. `fields`: { label: { saved, kind } } — the label "channel" is the channel box,
+ * "text" the Text's content. Gimkit stores what the panel shows when the panel closes;
+ * `keeps(label, shown, before)` can make it keep something else.
+ *
+ * Every time the panel is open is a "session": which boxes were written in it and which were
+ * read, in order ("w:label" / "r:label").
+ */
+function settingsPanelPage({ fields, keeps = (label, shown) => shown, missing = false } = {}) {
+  const labels = Object.keys(fields);
+  const place = (label) => ({ x: 1200, y: 300 + 50 * labels.indexOf(label), hx: 1150, hy: 290 + 50 * labels.indexOf(label) });
+  const saved = Object.fromEntries(labels.map((l) => [l, fields[l].saved]));
+  const s = { open: missing ? null : false, saved, shown: { ...saved }, editing: null, located: null, opens: 0, sessions: [], typed: [], keys: [], waits: [], tabClicks: 0, onAllOptions: false };
+  const note = (what) => {
+    const session = s.sessions[s.sessions.length - 1];
+    if (session[session.length - 1] !== what) session.push(what);
+  };
+  const close = () => {
+    if (!s.open) return;
+    for (const l of labels) s.saved[l] = keeps(l, s.shown[l], s.saved[l]);
+    s.open = false;
+    s.editing = null;
+  };
+  const located = (label) => ({ ok: true, ...place(label), kind: fields[label].kind || "input", current: s.shown[label], label });
+  return {
+    state: s,
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
+    getByRole: () => ({ first() { return this; }, count: async () => 0 }),
+    mouse: {
+      async click(x, y) {
+        if (s.open) {
+          const box = labels.find((l) => place(l).x === x && place(l).y === y);
+          const label = labels.find((l) => place(l).hx === x && place(l).hy === y);
+          if (box && fields[box].kind === "switch") {
+            s.shown[box] = s.shown[box] === "true" ? "false" : "true";
+            note(`w:${box}`);
+          } else if (box) s.editing = box;
+          else if (label) s.editing = null;
+        } else if (s.open === false && x === 400 && Math.abs(y - 300) <= 8) {
+          s.open = true;
+          s.opens += 1;
+          s.shown = { ...s.saved };
+          s.onAllOptions = false;
+          s.sessions.push([]);
+        }
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key === "Escape") close();
+        else if (key === "Tab") s.editing = null;
+        else if (key === "Delete" && s.editing) {
+          s.shown[s.editing] = "";
+          note(`w:${s.editing}`);
+        }
+      },
+      async type(text) {
+        s.typed.push(text);
+        if (!s.editing) return;
+        s.shown[s.editing] += text;
+        note(`w:${s.editing}`);
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "matcherSource" in arg) {
+        if (!s.open) return false;
+        s.tabClicks += 1;
+        s.onAllOptions = true;
+        return true;
+      }
+      if (src.includes("aria-selected")) return !!s.open && s.onAllOptions;
+      if (arg && typeof arg === "object" && "pattern" in arg) {
+        if (!s.open) return { ok: false, reason: "no-sidebar" };
+        const re = new RegExp(arg.pattern, "i");
+        const label = labels.find((l) => l !== "channel" && l !== "text" && re.test(l));
+        if (!label) return { ok: false, reason: "label-not-found", labels: labels.filter((l) => l !== "channel" && l !== "text") };
+        s.located = label;
+        note(`r:${label}`);
+        return located(label);
+      }
+      if (arg && typeof arg === "object" && "wantKind" in arg) return s.open && "channel" in fields ? { ...located("channel"), isSelect: true, header: "Trigger when receiving on" } : { ok: false, reason: s.open ? "no-header" : "no-sidebar" };
+      if (typeof arg === "number") return !!s.open && "text" in fields; // "the panel of a device with a text box"
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: !!s.open };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      if (src.includes("edit wire")) return !!s.open;
+      if (src.includes('document.querySelectorAll("h5")')) return [];
+      if (src.includes("data-gkc-text-field")) {
+        if (!s.open) return { ok: false, reason: "no-panel" };
+        note("r:text");
+        return { ...located("text"), tag: "TEXTAREA", value: s.shown.text };
+      }
+      if (src.includes("data-gkc-channel-field='1'")) {
+        if (!s.open) return "";
+        note("r:channel");
+        return s.shown.channel;
+      }
+      if (src.includes("data-gkc-option-field='1'")) return s.open && s.located ? s.shown[s.located] : "";
+      throw unexpectedScript(fn);
+    },
+  };
+}
+const delay = (value) => ({ key: "delay", label: "delay", display: "Trigger Delay", value });
+const triggerFields = (channel = "", delaySaved = "0") => ({ channel: { saved: channel, kind: "autocomplete" }, "Trigger Delay": { saved: delaySaved }, "Max Triggers": { saved: "0" } });
+
+test("trigger with one option: three opens instead of four — and still one write per open, each read back from a fresh panel", async () => {
+  const page = settingsPanelPage({ fields: triggerFields() });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", options: [delay(2)], x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual(r.options.map((o) => [o.key, o.ok, o.read]), [["delay", true, "2"]]);
+  assert.deepEqual(page.state.saved, { channel: "go", "Trigger Delay": "2", "Max Triggers": "0" });
+  assert.equal(page.state.opens, 3);
+  assert.deepEqual(page.state.sessions, [
+    ["r:channel", "w:channel", "r:channel"], // typed, and read straight after typing
+    ["r:channel", "r:Trigger Delay", "w:Trigger Delay"], // the re-check of the channel; then, in that same fresh panel, the option
+    ["r:Trigger Delay"], // the re-check of the option
+  ]);
+  assert.equal(page.state.open, false, "closed at the end");
+});
+
+test("each further option costs one open more (it was two)", async () => {
+  const page = settingsPanelPage({ fields: triggerFields() });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", options: [delay(2), { key: "max", label: "max triggers", display: "Max Triggers", value: 5 }], x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual(page.state.saved, { channel: "go", "Trigger Delay": "2", "Max Triggers": "5" });
+  assert.equal(page.state.opens, 4, "it was 6");
+  assert.deepEqual(page.state.sessions.map((session) => session.filter((x) => x.startsWith("w:"))), [["w:channel"], ["w:Trigger Delay"], ["w:Max Triggers"], []], "never two writes in one open");
+
+  // An options { … } command: the same handing on.
+  const two = settingsPanelPage({ fields: triggerFields("go") });
+  const o = await executeAction(two, { kind: "option", name: "T", changes: { "Trigger Delay": 2, "Max Triggers": 5 }, x: 400, y: 300 });
+  assert.deepEqual([o.ok, o.read, two.state.opens], [true, "Trigger Delay = 2; Max Triggers = 5", 3]);
+});
+
+test("a re-run where everything is set already opens the device once and writes nothing", async () => {
+  const page = settingsPanelPage({ fields: triggerFields("go", "2") });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", options: [delay(2)], x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual([page.state.opens, page.state.typed, page.state.open], [1, [], false], "it was three opens");
+});
+
+test("a channel that was not kept is not handed on: the panel is closed and the channel typed again, as before", async () => {
+  let tries = 0;
+  // Gimkit drops the channel the first time it is typed.
+  const page = settingsPanelPage({ fields: triggerFields(), keeps: (label, shown, before) => (label === "channel" && shown === "go" && (tries += 1) === 1 ? before : shown) });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", options: [delay(2)], x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual(page.state.saved, { channel: "go", "Trigger Delay": "2", "Max Triggers": "0" });
+  assert.deepEqual(page.state.sessions.map((session) => session.filter((x) => x.startsWith("w:"))), [["w:channel"], [], ["w:channel"], ["w:Trigger Delay"], []]);
+});
+
+test("an option that was not kept fails as before, with the panel closed; the option after it is not tried", async () => {
+  const page = settingsPanelPage({ fields: triggerFields("go"), keeps: (label, shown, before) => (label === "Trigger Delay" ? before : shown) });
+  const r = await executeAction(page, { kind: "trigger", name: "T", channel: "go", options: [delay(2), { key: "max", label: "max triggers", display: "Max Triggers", value: 5 }], x: 400, y: 300 });
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /^option-delay:option-not-persisted: after reopening it shows "0" \(wanted 2\)/);
+  assert.deepEqual([page.state.saved["Max Triggers"], page.state.open], ["0", false]);
+  // One open for the channel (already there) and the first write; a re-check; a second write and its re-check.
+  assert.equal(page.state.opens, 4);
+});
+
+test("text with an option, and place with an option on a device that is there: the checking open is the writing open", async () => {
+  const sign = settingsPanelPage({ fields: { text: { saved: "Text here..." }, "Text Size": { saved: "24" } } });
+  const r = await executeAction(sign, { kind: "text", text: "Hello", options: [{ key: "size", label: "text size", display: "Text Size", value: 32 }], x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual([sign.state.saved, sign.state.opens], [{ text: "Hello", "Text Size": "32" }, 3]);
+
+  const placed = settingsPanelPage({ fields: triggerFields() });
+  const p = await executeAction(placed, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300, options: { "Trigger Delay": 2 } });
+  assert.deepEqual([p.ok, p.detail, placed.state.saved["Trigger Delay"]], [true, "already-present", "2"]);
+  assert.equal(placed.state.opens, 2, "the check that found the device, used for the write; and the re-check (it was three)");
+
+  // Without options nothing is handed on: the check closes its panel, as it always did.
+  const bare = settingsPanelPage({ fields: triggerFields() });
+  assert.equal((await executeAction(bare, { kind: "place", deviceType: "Trigger", name: "T", x: 400, y: 300 })).detail, "already-present");
+  assert.deepEqual([bare.state.opens, bare.state.open], [1, false]);
+});
+
+test("a panel that was handed on but is no longer there is simply opened again", async () => {
+  const page = settingsPanelPage({ fields: triggerFields() });
+  // The step before says it left the panel open — but nothing is open.
+  const r = await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 }, { panelOpen: true });
+  assert.deepEqual([r.ok, r.read, page.state.opens], [true, "2", 2]);
+  const kept = await setDeviceOption(page, device("trigger"), { label: "Max Triggers", value: 5 }, { keepOpen: true });
+  assert.deepEqual([kept.ok, kept.open, page.state.open], [true, true, true], "says so when it leaves the panel open");
+  const same = await setDeviceOption(page, device("trigger"), { label: "Max Triggers", value: 5 }, { panelOpen: true });
+  assert.deepEqual([same.unchanged, same.open, page.state.open, page.state.opens], [true, undefined, false, 4], "worked in the open panel, and closed it");
+});
+
 // ------------------------------------------------------------------ opening a device
 group("ui: a click on a device is followed by looks at the page, not by a fixed 570 ms");
 

@@ -1314,7 +1314,7 @@ async function fillChannelField(page, channel, kind) {
  * stored, so the first look that reads exactly that channel settles it; any other answer is
  * only believed after the time the fixed pauses took (200 ms, and 150 ms before the read).
  */
-async function reopenAndReadChannel(page, item, kind, want) {
+async function reopenAndReadChannel(page, item, kind, want, { keepOpen = false } = {}) {
   // The caller has just closed the panel, and openDeviceAt checks that once more.
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return null;
@@ -1332,6 +1332,8 @@ async function reopenAndReadChannel(page, item, kind, want) {
     { timeout: 350 },
   );
   if (v === null) return null;
+  // (keepOpen: the channel is saved and the panel is wanted by the next setting — see setDeviceOption.)
+  if (keepOpen && sameName(want, v)) return v;
   await page.keyboard.press("Escape").catch(() => {}); // close any opened dropdown
   return v;
 }
@@ -1490,7 +1492,7 @@ async function tagTextContentField(page) {
  * Set a Text device's content with REAL typing (synthetic .value writes do not
  * persist in Gimkit), then reopen the device and read the field back.
  */
-export async function configureTextLabel(page, item, label) {
+export async function configureTextLabel(page, item, label, { keepOpen = false } = {}) {
   const want = String(label);
   let read = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -1512,9 +1514,9 @@ export async function configureTextLabel(page, item, label) {
     // Already this text: a freshly opened device shows what Gimkit has saved, so there is
     // nothing to type and nothing a second open could add.
     if (field.value.trim() === want.trim()) {
-      await dismissDevicePanel(page);
+      if (!keepOpen) await dismissDevicePanel(page);
       cfgLog(`  [text] already "${want}" — nothing to type`);
-      return { ok: true, read: field.value, unchanged: true };
+      return { ok: true, read: field.value, unchanged: true, ...(keepOpen ? { open: true } : {}) };
     }
     await page.mouse.click(field.x, field.y);
     await page.waitForTimeout(150);
@@ -1547,9 +1549,11 @@ export async function configureTextLabel(page, item, label) {
         { timeout: 200 },
       );
     }
-    await dismissDevicePanel(page);
+    // Saved, and the panel it was read from is wanted by the next setting: it stays open (see setDeviceOption).
+    const handOn = keepOpen && read !== null && read.trim() === want.trim();
+    if (!handOn) await dismissDevicePanel(page);
     cfgLog(`  [text] want="${want}" readBack=${read === null ? "(could not reopen)" : `"${read}"`} attempt=${attempt}`);
-    if (read !== null && read.trim() === want.trim()) return { ok: true, read };
+    if (read !== null && read.trim() === want.trim()) return { ok: true, read, ...(handOn ? { open: true } : {}) };
   }
   return { ok: false, reason: textFailure(want, read) };
 }
@@ -1560,16 +1564,16 @@ export function textFailure(want, read) {
   return `text-not-persisted: after reopening, the Text shows "${read}" (wanted "${want}")`;
 }
 
-export async function configureButtonChannel(page, item, channelOut) {
+export async function configureButtonChannel(page, item, channelOut, { keepOpen = false } = {}) {
   const opened = await openDeviceForItem(page, item);
   if (!opened.ok) return { ok: false, reason: opened.method };
-  return setAndVerifyChannel(page, item, channelOut, "out");
+  return setAndVerifyChannel(page, item, channelOut, "out", { keepOpen });
 }
 
-export async function configureTriggerChannel(page, item, channelIn) {
+export async function configureTriggerChannel(page, item, channelIn, { keepOpen = false } = {}) {
   const opened = await openDeviceForItem(page, item);
   if (!opened.ok) return { ok: false, reason: opened.method };
-  return setAndVerifyChannel(page, item, channelIn, "in");
+  return setAndVerifyChannel(page, item, channelIn, "in", { keepOpen });
 }
 
 /**
@@ -1584,19 +1588,25 @@ export function channelFailure(channel, saved) {
 /**
  * Set channel, then reopen the device to confirm it PERSISTED; retry once if not.
  * (A channel the freshly opened device already shows is accepted without typing or reopening.)
+ *
+ * `keepOpen`: options of the same device follow. When this ends at a freshly opened panel that
+ * nothing was written into (the re-check passed, or the channel was there already), that panel
+ * is left open for them and the answer says so: { …, open: true } — see setDeviceOption.
  */
-async function setAndVerifyChannel(page, item, channel, kind) {
+async function setAndVerifyChannel(page, item, channel, kind, { keepOpen = false } = {}) {
   let saved = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const filled = await fillChannelField(page, channel, kind);
+    if (filled.unchanged && keepOpen) return { ok: true, channel, read: filled.read, unchanged: true, open: true };
     await dismissDevicePanel(page);
     if (filled.unchanged) return { ok: true, channel, read: filled.read, unchanged: true };
-    saved = await reopenAndReadChannel(page, item, kind, channel);
-    await dismissDevicePanel(page);
+    saved = await reopenAndReadChannel(page, item, kind, channel, { keepOpen });
     // The whole name must be the same, capitals included; a failed reopen (null) is not a pass.
     const ok = saved !== null && sameName(channel, saved);
+    const handOn = ok && keepOpen;
+    if (!handOn) await dismissDevicePanel(page);
     cfgLog(`  [channel ${kind}] VERIFY reopen "${item.name}" saved=${saved === null ? "(could not reopen)" : `"${saved}"`} -> ${ok}`);
-    if (ok) return { ok: true, channel, read: saved };
+    if (ok) return { ok: true, channel, read: saved, ...(handOn ? { open: true } : {}) };
     if (attempt < 2) {
       cfgLog(`  [channel ${kind}] not persisted — retrying once`);
       await openDeviceForItem(page, item);
