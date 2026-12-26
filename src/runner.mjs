@@ -345,24 +345,38 @@ export class GkcRunner {
     const onMap = this.direct ? await this.direct.mapProperties().catch(() => null) : null;
     // A removal by position names no device: when the spot holds one of the MAP's Property devices,
     // say which property goes (what this script itself put on a spot the rule knows by the "at" written).
+    // Positions are worked out here (the rule itself only sees them as written), so that the same
+    // spot written two ways — r0c0 and 100,120 — is one spot.
     const forTypes = [];
     const spotsL = new Layout({ originX: this.layout.originX, originY: this.layout.originY, gapX: this.layout.gapX, gapY: this.layout.gapY });
+    const touched = new Set(); // properties of the map that the script has removed or placed again so far
+    const mapProp = (name) => (onMap ? [...onMap.devices].find(([k]) => k.toLowerCase() === String(name).toLowerCase())?.[1] : undefined);
     for (const a of actions) {
       if (a && a.kind === "layout") await this.applyLayout(spotsL, a, vp);
       let told = a;
+      const spotMatters = a && ((a.kind === "place" && a.deviceType === "Property") || (a.kind === "property" && a.at != null && a.at !== "") || (a.kind === "remove" && !a.name));
+      if (spotMatters && !(Number.isFinite(a.x) && Number.isFinite(a.y))) {
+        const pos = GkcRunner.locate(spotsL, a).pos;
+        if (pos) told = { ...a, ...pos };
+      }
       if (this.direct && a && a.kind === "remove" && !a.name) {
         try {
-          const at = Number.isFinite(a.x) && Number.isFinite(a.y) ? a : { ...a, ...(GkcRunner.locate(spotsL, a).pos || {}) };
-          const pos = Number.isFinite(at.x) && Number.isFinite(at.y) ? await this.direct.worldOf(at) : null;
+          const pos = Number.isFinite(told.x) && Number.isFinite(told.y) ? await this.direct.worldOf(told) : null;
           const [there] = pos ? await this.direct.devicesAt(pos, "property") : [];
-          if (there && there.options && there.options.propertyName) told = { kind: "remove", name: there.options.propertyName };
+          // (The map as it was BEFORE this script: a property the script has already removed or
+          // placed again is no longer what stands there.)
+          const prop = there && there.options ? there.options.propertyName : null;
+          if (prop && !touched.has(prop)) told = { kind: "remove", name: prop };
         } catch {
-          /* no editor view to ask: the rule goes by the "at" as written */
+          /* no editor view to ask: the rule goes by the spot alone */
         }
       }
+      if (a && a.kind === "remove" && a.name && mapProp(a.name)) touched.add(mapProp(a.name));
+      if (a && a.kind === "place" && a.deviceType === "Property") touched.add(answersBy(a) || a.name || "");
+      if (told && told.kind === "remove" && told.name && told !== a) touched.add(told.name);
       forTypes.push(told);
     }
-    const typeState = declaredPropTypes(forTypes, { devices: onMap ? onMap.devices : null, types: onMap ? onMap.types : null, from: single ? copyPropTypeState(this.propState) : null });
+    const typeState = declaredPropTypes(forTypes, { devices: onMap ? onMap.devices : null, names: onMap ? onMap.names : null, types: onMap ? onMap.types : null, from: single ? copyPropTypeState(this.propState) : null });
     const buildTypes = resolvePropTypes(typeState, onMap ? onMap.types : null);
     const propNamesLower = new Map(); // lower → exact
     // Block code may put a channel's name together while the game runs (broadcast "room-" + {n}):
@@ -491,7 +505,12 @@ export class GkcRunner {
       // What the device shows / holds from now on (a run finds it by that, too).
       const device = entry || (a.name ? entryNamed(String(a.name).toLowerCase()) : null);
       if (device && spec.name === "Text" && setBy.has("text") && typeof values.text === "string") device.words = values.text;
-      if (device && spec.name === "Property" && setBy.has("propertyName") && typeof values.propertyName === "string") device.prop = values.propertyName;
+      if (spec.name === "Property" && setBy.has("propertyName") && typeof values.propertyName === "string" && values.propertyName) {
+        if (device) device.prop = values.propertyName;
+        // (A property made by renaming exists: block code and settings may name it.)
+        propsPlaced.add(values.propertyName.toLowerCase());
+        if (!propNamesLower.has(values.propertyName.toLowerCase())) propNamesLower.set(values.propertyName.toLowerCase(), values.propertyName);
+      }
     };
 
     for (const raw of actions) {
@@ -1346,9 +1365,18 @@ export class GkcRunner {
       const s = await this.editor.status().catch(() => null);
       const why = s && typeof s.phase === "string" && s.phase !== "preGame" ? `a game is running on it ("${s.phase}")` : s && (s.connection === "lost" || s.connection === "reconnecting" || s.offline === true) ? "the editor has no connection to Gimkit" : null;
       this.saved = why ? false : await this.editor.save().then(() => true, () => false);
+      // (Nothing confirms a save: when the connection is gone right after it, count it as not saved.)
+      let after = null;
+      if (this.saved) {
+        const s2 = await this.editor.status().catch(() => null);
+        if (s2 && (s2.connection === "lost" || s2.connection === "reconnecting" || s2.offline === true)) {
+          this.saved = false;
+          after = "the connection to Gimkit was lost as the save was sent";
+        }
+      }
       this.editor.unsaved = !this.saved;
       if (!this.saved) {
-        const w = `The map was built but NOT saved${why ? ` — ${why}` : " — the save could not be sent"}. Save it before leaving the editor: run "gkc save", or press Build again in the build menu`;
+        const w = `The map was built but NOT saved${why || after ? ` — ${why || after}` : " — the save could not be sent"}. Save it before leaving the editor: run "gkc save", or press Build again in the build menu`;
         this.warnings.push(w);
         if (this.verbose) log(`  ! ${w}`);
       }

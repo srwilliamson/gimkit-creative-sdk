@@ -85,11 +85,14 @@ form is not described in this file. Write the script form.)
 7. **A second version is built on top of the first.** When the person comes back for a change,
    the map still holds what the earlier script built: a device the new script no longer
    names stays there and keeps working, and so does block code on a channel the new script
-   no longer uses. So keep every name, kind and position you do not mean to change, and for
-   each device of the earlier version that you renamed, dropped, or whose
-   `blocks … on <channel>` now uses another channel, write `remove "Old Name"` at the top of
-   the new script (removing a device that is not there is not a mistake) and place it again
-   below. Or tell the person to build the new version on an empty map.
+   no longer uses — and a setting, a wire or a block code that the new script simply leaves
+   out. So keep every name, kind and position you do not mean to change, and for each device
+   of the earlier version that you renamed, dropped, turned into another kind of device, took
+   a setting or a block code away from, or whose `blocks … on <channel>` now uses another
+   channel, write `remove "Old Name"` at the top of the new script (removing a device that is
+   not there is not a mistake) and place it again below. For a wire the new version no
+   longer has, write `unwire "From" -> "To"`. Or tell the person to build the new version on
+   an empty map — when much has changed, that is the safer advice.
 
 **Devices and their settings**
 
@@ -225,5 +228,5 @@ commands.
 - [ ] Every `{property}` in block code is declared by a `property` line above it, same capitals.
 - [ ] Block code is only on devices that can hold it; `text =` only on a Text or Game Overlay.
 - [ ] No block code is long (about 10 statements at most); no loops; no `append`.
-- [ ] If this is a changed version of an earlier script: a `remove "…"` line at the top for every device that was renamed or dropped (or the person builds on an empty map).
+- [ ] If this is a changed version of an earlier script: a `remove "…"` line at the top for every device that was renamed, dropped, changed in kind, or lost a setting or block code, and `unwire` for every wire that went (or the person builds on an empty map).
 - [ ] Nothing in the script was invented: every command is in Part 3.

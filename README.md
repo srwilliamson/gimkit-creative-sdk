@@ -894,7 +894,7 @@ After that:
 2. Click it and paste a `.gkc` script — or a JSON map — into the box.
 3. **Check** lists mistakes with their line and adds up the map memory, without changing
    anything. **Build** (or Ctrl+Enter anywhere in the panel) checks, builds, and saves the map;
-   the log shows each step, as `gkc run` does, and its last line says whether the map was saved.
+   the log shows each step, as `gkc run` does, and ends by saying whether the map was saved.
 
 What to know:
 

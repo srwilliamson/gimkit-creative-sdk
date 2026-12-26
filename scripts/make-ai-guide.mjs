@@ -99,8 +99,16 @@ function onlyWhen(d, o) {
     }
   };
   const parts = [];
-  for (const group of o.hideIf) {
-    if (group.some((c) => !has(c.key))) continue; // this group can never hide the setting
+  // A condition on a setting that is not printed (Gimkit keeps it for its staff) cannot be
+  // written and is met by every device an ordinary account places: it is left out.
+  const printed = (key) => {
+    const o2 = d.options.find((x) => x.key === key);
+    return !!o2 && !optionBlocked(d, o2);
+  };
+  for (const whole of o.hideIf) {
+    if (whole.some((c) => !has(c.key))) continue; // this group can never hide the setting
+    const group = whole.filter((c) => printed(c.key));
+    if (!group.length) continue;
     const alternatives = group.map(not);
     if (alternatives.some((a) => a === null)) continue;
     const sameKey = group.length > 1 && group.every((c) => c.key === group[0].key && c.compare === "NOT_EQUAL");
@@ -216,10 +224,25 @@ const part4 = [
 
 // ------------------------------------------------------------------ Part 5: terrain, and what cannot be placed
 const floors = cat.terrains.map((t) => t.name).sort((a, b) => a.localeCompare(b));
-const namesOf = (list) => [...new Set((list || []).map((x) => x.name).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-const items = namesOf(cat.items);
-const props = namesOf(cat.props);
-const skins = namesOf(cat.skins);
+// Only names the Check accepts where the guide says they go (some props and skins are kept for Gimkit's staff).
+const optionOf = (deviceName, test) => {
+  const d = allDevices().find((x) => x.name === deviceName);
+  const o = d && d.options.find(test);
+  return d && o ? [d, o] : null;
+};
+const accepted = (where, name) => {
+  if (!where) return true;
+  try {
+    coerceOptionValue(where[0], where[1], name);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const namesOf = (list, where) => [...new Set((list || []).map((x) => String(x.name || "").trim()).filter((n) => n && accepted(where, n)))].sort((a, b) => a.localeCompare(b));
+const items = namesOf(cat.items, optionOf("Item Granter", (o) => o.type === "itemId"));
+const props = namesOf(cat.props, optionOf("Prop", (o) => /^prop( ?id)?$/i.test(o.label)));
+const skins = namesOf(cat.skins, allDevices().map((d) => [d, d.options.find((o) => o.type === "skinId")]).find(([, o]) => o) || null);
 const part5 = [
   "# Part 5 — Names to copy, and what cannot be placed",
   "",

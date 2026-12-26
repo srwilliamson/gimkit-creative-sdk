@@ -477,9 +477,11 @@ export class GkcSim {
       return list[0];
     };
     if (name) {
+      const named = ofType.filter((d) => lower(d.name) === lower(name));
       const known = this.ids.get(lower(name));
-      if (known && ofType.includes(known)) return known;
-      const byName = pick(ofType.filter((d) => lower(d.name) === lower(name)), `are named "${name}"`);
+      // (As in the driver: a device CALLED that comes before one that was only reached by the word.)
+      if (known && ofType.includes(known) && (lower(known.name) === lower(name) || !named.length)) return known;
+      const byName = pick(named, `are named "${name}"`);
       if (byName) return byName;
       if (!type || type === "property") {
         const byProp = pick(this.devices.filter((d) => d.type === "property" && d.options.propertyName === name), `hold the property "${name}"`);

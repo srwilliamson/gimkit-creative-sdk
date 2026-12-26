@@ -283,6 +283,8 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     `position:fixed;display:none;flex-direction:column;gap:7px;width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:hidden;box-sizing:border-box;padding:10px 11px;border-radius:12px;background:${COLORS.bg};border:1px solid ${COLORS.line};box-shadow:0 6px 28px rgba(0,0,0,.6);`,
   );
   panel.id = "gkcBuilderPanel";
+  panel.tabIndex = -1; // a click on the log or the status line keeps the focus (and Ctrl+Enter) in the panel
+  panel.style.outline = "none";
 
   const head = el("div", "display:flex;align-items:center;gap:8px;");
   const title = el("div", `flex:1;font-weight:800;color:${COLORS.accent};`, "Build this map from a script");
@@ -347,7 +349,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     // A long build writes more rows than are kept: the oldest PROGRESS rows go first, so that
     // every warning and every failure can still be read when it has ended.
     while (out.childNodes.length > 600) {
-      const plain = [...out.childNodes].find((n) => n.dataset && n.dataset.kind !== "warn" && n.dataset.kind !== "bad");
+      const plain = [...out.childNodes].find((n) => n !== row && n.dataset && n.dataset.kind !== "warn" && n.dataset.kind !== "bad");
       (plain || out.firstChild).remove();
     }
     out.scrollTop = out.scrollHeight;
@@ -358,6 +360,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   };
 
   // ---------------------------------------------------------------- showing and hiding
+  const keysDown = new Set(); // keys whose press the menu kept (see the listeners further down)
   let open = false;
   const anchor = () => (mode === "docked" ? dock : button);
   const fitPanel = () => {
@@ -382,6 +385,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     open = !!v;
     // A closed panel must not keep the keyboard: the caret leaves the box, and keys are the editor's again.
     if (!open && document.activeElement && panel.contains(document.activeElement)) document.activeElement.blur();
+    if (!open) keysDown.clear();
     panel.style.display = open ? "flex" : "none";
     // (When the menu hides itself — the editor went away for a moment — the choice stays the person's.)
     if (remember) store.set(KEYS.open, open ? "1" : "0");
@@ -495,6 +499,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
       if (!report || !report.total) return;
       if (report.saved === false) say("NOT saved: the map holds what was built, but Gimkit has not stored it. Press Build again (it sends the save even when nothing else changes), or reload the page to go back to the last saved map.", "bad");
       else if (!report.failed.length) say(doneLine(report), "ok");
+      else if (report.saved === true) say("Not everything was built (see the ✗ lines) — what was built is saved.", "warn");
     });
 
   // ---------------------------------------------------------------- events
@@ -547,12 +552,11 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   // And the END of something the editor saw begin is the editor's too: a key held on the map and
   // let go in the box, a mouse button pressed on the map and let go over the panel — swallowing
   // those would leave the editor with a key or a button "still down".
-  const keysDown = new Set(); // keys whose press the menu kept
   let pressInside = false; // a mouse / pointer / touch press that began in the menu
   for (const type of ["keydown", "keypress", "keyup"]) {
     root.addEventListener(type, (e) => {
       const mine = panel.contains(e.target);
-      if (type === "keydown" && mine) keysDown.add(e.code || e.key);
+      if (type === "keydown" && mine && !e.repeat) keysDown.add(e.code || e.key);
       if (type === "keyup") {
         if (!keysDown.delete(e.code || e.key)) return; // its press was the editor's
       } else if (!mine) return;
@@ -576,6 +580,20 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     root.addEventListener(type, (e) => e.stopPropagation());
   }
   window.addEventListener("blur", () => keysDown.clear());
+  // The caret left the panel: a key that went down in it will come up somewhere else, which is
+  // not the menu's to keep. A press that began in the menu and ends outside it is over, too.
+  panel.addEventListener("focusout", (e) => {
+    if (!panel.contains(e.relatedTarget)) keysDown.clear();
+  });
+  for (const type of ["mouseup", "touchend", "pointercancel"]) {
+    window.addEventListener(
+      type,
+      (e) => {
+        if (!root.contains(e.target)) pressInside = false;
+      },
+      true,
+    );
+  }
 
   // The button: a click opens the panel, a drag moves the button (and the place is remembered).
   let drag = null;

@@ -36,7 +36,10 @@ export function newPropTypeState() {
     // What a command can call a Property device by (lower-case) → the property it holds: the
     // device's own name, and the property's name (a run finds the device by either).
     devices: new Map(),
-    spots: new Map(), // where a line put a Property ("at" as written) → the property, for a removal by position
+    // Which of the keys of `devices` are a device's own NAME (the others are only the property a
+    // device holds: a renamed property's old name must not go on meaning that device).
+    named: new Set(),
+    spots: new Map(), // where a line put a Property (its position) → the property, for a removal by position
     dropped: new Set(), // properties of the map that the script removed or renamed: the map's type no longer counts
     onMap: null, // property name → type of the map's own Property devices, when known (for a rename)
   };
@@ -44,6 +47,8 @@ export function newPropTypeState() {
 
 /** Where a command points, as written — good enough to tell "the same spot" within one script. */
 function spotKey(a) {
+  // (A position the caller has worked out comes first: "r0c0" and "100,120" may be one spot.)
+  if (Number.isFinite(a.x) && Number.isFinite(a.y)) return `${a.world ? "world " : ""}${a.x},${a.y}`;
   if (a.at !== undefined && a.at !== null && a.at !== "") return typeof a.at === "string" ? a.at.trim().toLowerCase().replace(/\s+/g, " ") : JSON.stringify(a.at);
   if (Number.isFinite(a.x) && Number.isFinite(a.y)) return `${a.world ? "world " : ""}${a.x},${a.y}`;
   return null;
@@ -114,10 +119,24 @@ export function stepPropTypes(state, a) {
   const answersTo = (name) => {
     if (!state.devices.has(lower(name))) state.devices.set(lower(name), name);
   };
-  /** Where this line put the property, for a later "remove at <that spot>". */
+  /** Where this line put the property, for a later "remove at <that spot>" (a property stands on one spot). */
   const standsAt = (name) => {
     const spot = spotKey(a);
-    if (spot) state.spots.set(spot, name);
+    if (!spot) return;
+    for (const [k, v] of state.spots) if (v === name) state.spots.delete(k);
+    state.spots.set(spot, name);
+  };
+  /**
+   * The device that held `held` now holds `name`: its own names follow it; the old property's
+   * name, by which it was only FOUND, no longer means it (a later line may use that name anew).
+   */
+  const holdsNow = (held, name) => {
+    for (const [k, v] of [...state.devices]) {
+      if (v !== held) continue;
+      if (state.named.has(k)) state.devices.set(k, name);
+      else state.devices.delete(k);
+    }
+    for (const [k, v] of state.spots) if (v === held) state.spots.set(k, name);
   };
   /** The type a property has so far: said by the script, else the map's own (unless the script took that device away). */
   const typeSoFar = (name) => state.types.get(name) || state.fallback.get(name) || (state.onMap && !state.dropped.has(name) ? state.onMap.get(name) : undefined);
@@ -128,12 +147,14 @@ export function stepPropTypes(state, a) {
       state.types.delete(held);
       state.fallback.delete(held);
       state.dropped.add(held);
-      for (const [k, v] of state.devices) if (v === held) state.devices.set(k, a.name);
-      for (const [k, v] of state.spots) if (v === held) state.spots.set(k, a.name);
+      holdsNow(held, a.name);
     }
     // (A position on a property line only counts when the property is new: an existing one stays where it is.)
-    if (held === undefined) standsAt(a.name);
-    declare(a.name, a.propertyType || "Number");
+    if (held === undefined) {
+      standsAt(a.name);
+      state.named.add(lower(a.name)); // a new device, named after its property
+    }
+    declare(a.name, a.propertyType || "Number", held === undefined ? a.name : null);
   } else if (a.kind === "place" && a.deviceType === "Property") {
     const said = readPropertyOptions(a.options, a.raw || (a.options && a.options.raw) || null);
     const held = typeof a.name === "string" && a.name ? state.devices.get(lower(a.name)) : undefined;
@@ -146,10 +167,10 @@ export function stepPropTypes(state, a) {
       state.types.delete(held);
       state.fallback.delete(held);
       state.dropped.add(held);
-      for (const [k, v] of state.devices) if (v === held) state.devices.set(k, name);
-      for (const [k, v] of state.spots) if (v === held) state.spots.set(k, name);
+      holdsNow(held, name);
       if (type) state.types.set(name, type);
     }
+    if (typeof a.name === "string" && a.name) state.named.add(lower(a.name));
     standsAt(name);
     if (said.type) declare(name, said.type, a.name || name);
     else {
@@ -176,8 +197,7 @@ export function stepPropTypes(state, a) {
       name = said.name;
       if (type) state.types.set(name, type);
       state.gone.delete(name);
-      for (const [k, v] of state.devices) if (v === held) state.devices.set(k, name);
-      for (const [k, v] of state.spots) if (v === held) state.spots.set(k, name);
+      holdsNow(held, name);
       answersTo(name);
     }
     if (said.type) declare(name, said.type, null);
@@ -189,7 +209,11 @@ export function stepPropTypes(state, a) {
     state.fallback.delete(held);
     state.gone.add(held);
     state.dropped.add(held);
-    for (const [k, v] of state.devices) if (v === held) state.devices.delete(k);
+    for (const [k, v] of [...state.devices]) {
+      if (v !== held) continue;
+      state.devices.delete(k);
+      state.named.delete(k);
+    }
     for (const [k, v] of state.spots) if (v === held) state.spots.delete(k);
   }
   return state;
@@ -206,10 +230,16 @@ export function stepPropTypes(state, a) {
  *        that a property the script renames keeps the type the map holds
  * @param {object} [opts.from]  a state to carry on from (one command at a time)
  */
-export function declaredPropTypes(actions, { devices = null, types = null, from = null } = {}) {
+export function declaredPropTypes(actions, { devices = null, names = null, types = null, from = null } = {}) {
   const state = from || newPropTypeState();
+  if (!state.named) state.named = new Set();
   if (types) state.onMap = new Map(types);
-  for (const [device, name] of devices || []) if (!state.devices.has(lower(device))) state.devices.set(lower(device), name);
+  // (names: which of those keys are a device's own name; without it every key counts as one.)
+  for (const [device, name] of devices || []) {
+    if (state.devices.has(lower(device))) continue;
+    state.devices.set(lower(device), name);
+    if (!names || [...names].some((n) => lower(n) === lower(device))) state.named.add(lower(device));
+  }
   for (const a of actions || []) stepPropTypes(state, a);
   return state;
 }
@@ -236,6 +266,7 @@ export function copyPropTypeState(state) {
     fallback: new Map(state.fallback),
     gone: new Set(state.gone),
     devices: new Map(state.devices),
+    named: new Set(state.named || []),
     spots: new Map(state.spots || []),
     dropped: new Set(state.dropped || []),
     onMap: state.onMap ? new Map(state.onMap) : null,

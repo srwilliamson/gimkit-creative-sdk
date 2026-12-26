@@ -105,7 +105,10 @@ export function createBuilder({ bridge, timeoutMs = 6000, pollMs = 30 } = {}) {
         await run.editor.requireEditable();
         run.editor.unsaved = unsaved;
         const report = await run.run(actions, { force, save });
-        unsaved = report.saved === false;
+        // (Only a run that got as far as its save decides this: a build that failed its check
+        // has saved nothing and changes nothing about what is still owed.)
+        if (report.saved === true) unsaved = false;
+        else if (report.saved === false) unsaved = true;
         return report;
       });
     },

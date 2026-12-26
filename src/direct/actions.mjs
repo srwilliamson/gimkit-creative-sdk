@@ -145,12 +145,15 @@ export class DirectRun {
       throw new DirectError(`${list.length} devices ${what} — give each a different name, or add "at <position>" to say which one`);
     };
     if (name) {
+      const named = ofType.filter((d) => lower(d.name) === lower(name));
       const known = this.ids.get(lower(name));
       if (known) {
+        // (A device reached earlier through the property it holds or the words it shows does not
+        // take the name away from a device that is CALLED that — as the check reads it.)
         const d = ofType.find((x) => x.id === known);
-        if (d) return d;
+        if (d && (lower(d.name) === lower(name) || !named.length)) return d;
       }
-      const byName = pick(ofType.filter((d) => lower(d.name) === lower(name)), `are named "${name}"`);
+      const byName = pick(named, `are named "${name}"`);
       if (byName) return byName;
       if (!type || type === "property") {
         const byProp = pick(all.filter((d) => d.type === "property" && d.options.propertyName === name), `hold the property "${name}"`);
@@ -182,13 +185,17 @@ export class DirectRun {
   async mapProperties() {
     const types = new Map();
     const devices = new Map();
+    const names = new Set(); // the keys of `devices` that are a device's own name
     for (const d of await this.editor.devices()) {
       if (d.type !== "property" || !d.options.propertyName) continue;
       types.set(d.options.propertyName, VALUE_TYPE_NAME[d.options.valueType] || "Number");
       devices.set(d.options.propertyName, d.options.propertyName);
-      if (d.name) devices.set(d.name, d.options.propertyName);
+      if (d.name) {
+        devices.set(d.name, d.options.propertyName);
+        names.add(d.name);
+      }
     }
-    return { types, devices };
+    return { types, devices, names };
   }
 
   /**

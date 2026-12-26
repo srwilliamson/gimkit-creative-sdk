@@ -399,3 +399,63 @@ test("the rules an assistant most often needs: a second version, quoted text, a 
   for (const words of ["**A second version is built on top of the first.**", "**Text always goes in double quotes**", "**A property's name is a device name too**", "**the second replaces the first**", "about 180 of them"]) assert.ok(guide.includes(words), words);
   assert.ok(!guide.includes("A map with 150 block codes does not fit"));
 });
+
+// ---------------------------------------------------------------------------------------------
+group("what a second pair of reviewers found in those fixes");
+
+test("a renamed property's old name is free again: a new property of that name does not touch the renamed one", async () => {
+  const r = await both(script('place property "P" at r0c0 { Property Name = score; Property Type = Number; Default Value = 12345 }', "property out = 0 at r0c3", 'place trigger "T" at r0c1', 'options "P" { Property Name = total }', 'property score = "x" at r1c0', 'blocks "T" { property out = len({total}) }'));
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.failed.length, 0);
+  assert.deepEqual(await builtOn(r.map, "T"), ["set_property>text>text_length>text_join>get_property>text"], "total is still a Number");
+});
+
+test("a removal by position finds the property whichever way the spot is written", async () => {
+  const r = await both(script("property n = 5 at r0c0", "property out = 0 at r0c3", 'place trigger "T" at r0c1', "remove at 100,120", 'place property "n" at r0c0 { Default Value = 5 }', 'blocks "T" { property out = number({n}) + 1 }'));
+  assert.deepEqual(r.errors, []);
+  assert.match((await builtOn(r.map, "T"))[0], /math_number.*math_number/, "n is Text after it was placed again");
+});
+
+test("a text over two lines may hold '; word: …' in its second line", () => {
+  assert.deepEqual(optionsOf(script('place popup "P" at r0c0 {', '  Content Text = "Get the 12" pizza', 'Today only; price: 5 coins"', "  Header Text = Deal", "}")), { "Content Text": 'Get the 12" pizza\nToday only; price: 5 coins', "Header Text": "Deal" });
+});
+
+test("a device CALLED a name comes before one that was only reached by that word, in the run as in the check", async () => {
+  const src = script('place property "P" at r0c0 { Property Name = Lives }', 'place text "Lives" at r1c0 { Text = "3" }', "property Lives = 3", 'option "Lives" "Text Size" = 40');
+  const r = await both(src);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.failed.length, 0, show(r.failed));
+  assert.equal(r.devices.find((d) => d.name === "Lives").options.fontSize, 40);
+});
+
+test("a property made by renaming exists: a setting may name it", async () => {
+  const r = await rehearse().check(script("property old = 0 at r1c0", 'options "old" { Property Name = hits }', 'place counter "C" at r0c0 { Update Property = Yes; Property To Update = hits }'));
+  assert.deepEqual([r.errors, r.warnings.filter((w) => /names the property/.test(w))], [[], []]);
+});
+
+test("a build that fails its check does not forget a save that is still owed", async () => {
+  const bridge = new FakeBridge();
+  const real = bridge.call.bind(bridge);
+  let fail = 1;
+  bridge.call = (method, ...args) => {
+    if (method === "send" && args[0] === "SAVE" && fail > 0) {
+      fail -= 1;
+      return Promise.reject(new Error("no connection"));
+    }
+    return real(method, ...args);
+  };
+  const builder = createBuilder({ bridge, timeoutMs: 1500, pollMs: 1 });
+  assert.equal((await builder.build(BUILD)).saved, false);
+  await builder.build(`${BUILD}frobnicate`).catch(() => null);
+  await builder.build(`${BUILD}place trigger "T" at r5c5`);
+  assert.equal((await builder.build(BUILD)).saved, true);
+  assert.equal(saves(bridge), 1);
+});
+
+test("the guide lists only names the Check accepts, and no condition on a setting it does not print", () => {
+  const guide = fs.readFileSync(fromRoot("AI-GUIDE.md"), "utf8").replace(/\r\n/g, "\n");
+  const props = guide.slice(guide.indexOf("\n## Props\n"), guide.indexOf("\n## Skins\n"));
+  assert.ok(props.includes("Tree (Red)") && !props.includes("Crashed Ship"), "a prop kept for Gimkit's staff is not offered");
+  assert.ok(!/Only when[^\n]*`Infinite Health`/.test(guide));
+  assert.ok(guide.includes('`unwire "From" -> "To"`'));
+});

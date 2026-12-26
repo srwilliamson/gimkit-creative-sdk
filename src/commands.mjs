@@ -177,7 +177,7 @@ function valueCloses(lines, row, col) {
       if (c === "\\") j += 1;
       else if (c === ";") {
         if (r === row && marks % 2 === 1) paired = true;
-        if (paired && OPTION_LIKE.test(line.slice(j + 1))) return null;
+        if (r === row && paired && OPTION_LIKE.test(line.slice(j + 1))) return null;
         crossed = true;
       } else if (c === '"') {
         marks += 1;
@@ -720,7 +720,8 @@ function parseOptionsBody(body, line, lineBase = 0) {
     }
     // A value that opens a quote and never closes it: say so, instead of keeping the stray mark.
     if (unclosedQuote(m[2])) {
-      throw lineError(`Cannot parse option "${entry.text}"${inLine} — the quote that opens the value is never closed; end it with another " (or leave the quotes out)`, offset);
+      const brace = /\}\s*$/.test(entry.text) ? ' If the text goes on in the next line: a line of such a text must not end with "}" — put a word or a full stop after it' : "";
+      throw lineError(`Cannot parse option "${entry.text}"${inLine} — the quote that opens the value is never closed; end it with another " (or leave the quotes out).${brace}`, offset);
     }
     changes[label] = parseOptionValue(m[2]);
     raw[label] = unquote(m[2]);
