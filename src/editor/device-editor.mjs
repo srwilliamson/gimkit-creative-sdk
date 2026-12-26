@@ -583,6 +583,44 @@ export async function showAllOptionsTab(page) {
   return clickAllOptionsTab(page);
 }
 
+/**
+ * Would a box that has not been filled in yet read like this as well? An empty box does, and so
+ * does a switch that is off. A look that reads such a value proves less than one that reads
+ * "go" or "Yes", so nothing is concluded from it before the time the old fixed pause ended.
+ */
+export function readsLikeEmpty(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  return text === "" || text === "false";
+}
+
+/**
+ * Find a box of the open panel with `locate()` — which answers { ok, x, y, … } — and go on once
+ * the box stands at the same place on two looks in a row, for at most `timeout` ms. Resolves to
+ * the last look.
+ *
+ * It stands where a fixed pause was followed by one look. The box is about to be clicked by its
+ * coordinates, so what counts is that the panel has stopped moving — which the pause only hoped
+ * for. A box that is not found, or does not hold still, gets the whole time, as before.
+ *
+ * `believeEarly(look)`: may this look end the wait before the time is up? It says no for a
+ * look that would lead to doing NOTHING on thin evidence (see readsLikeEmpty); that conclusion
+ * is then drawn from the look at the end, where the old code drew it.
+ */
+export async function locateSteady(page, locate, timeout, believeEarly = () => true) {
+  let last = null;
+  await waitUntil(
+    page,
+    async () => {
+      const now = await locate();
+      const steady = !!(now && now.ok && last && last.ok && now.x === last.x && now.y === last.y);
+      last = now;
+      return steady && believeEarly(now);
+    },
+    { timeout },
+  );
+  return last;
+}
+
 async function panelIsTarget(page, targetName, deviceType) {
   if (!targetName || deviceType === "text") return true;
   // Triggers/buttons have no "Property Name" field — accept any device panel open.
@@ -1176,9 +1214,19 @@ async function focusChannelInput(page, kind) {
 
 async function fillChannelField(page, channel, kind) {
   await showAllOptionsTab(page);
-  await page.waitForTimeout(250);
 
-  const focus = await focusChannelInput(page, kind);
+  // (250 ms stood here.) The channel box, with what it reads, until it stands at the same place
+  // on two looks in a row. "Nothing to type" is not concluded early from an empty box.
+  const focus = await locateSteady(
+    page,
+    async () => {
+      const look = await focusChannelInput(page, kind);
+      if (look.ok) look.current = await readChannelField(page);
+      return look;
+    },
+    250,
+    (look) => !(sameName(channel, look.current) && readsLikeEmpty(look.current)),
+  );
   if (!focus.ok) {
     cfgLog(`  [channel ${kind}] FAIL: ${focus.reason}`);
     return { found: false, read: "", reason: focus.reason };
@@ -1187,7 +1235,7 @@ async function fillChannelField(page, channel, kind) {
 
   // Already this channel: a freshly opened device shows what Gimkit has saved, so there is
   // nothing to type. (Capitals count: "Go" and "go" are two different channels.)
-  const current = await readChannelField(page);
+  const current = focus.current;
   if (sameName(channel, current)) {
     cfgLog(`  [channel ${kind}] already "${current}" — nothing to type`);
     return { found: true, read: current, unchanged: true };
@@ -1219,19 +1267,29 @@ async function fillChannelField(page, channel, kind) {
  * Reopen a device by coords and read back its saved channel (true persistence check).
  * Resolves to null when the device could not be opened again — which is not the same as
  * "it has no channel", and must never count as saved.
+ *
+ * `want` is the channel that was typed. A panel that has just opened shows what Gimkit has
+ * stored, so the first look that reads exactly that channel settles it; any other answer is
+ * only believed after the time the fixed pauses took (200 ms, and 150 ms before the read).
  */
-async function reopenAndReadChannel(page, item, kind) {
+async function reopenAndReadChannel(page, item, kind, want) {
   // The caller has just closed the panel, and openDeviceAt checks that once more.
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return null;
   await showAllOptionsTab(page);
-  await page.waitForTimeout(200);
   // Find and tag the channel box (this only looks; it does not click). When it cannot be
   // found again there is nothing to read, which is "could not check", not "empty".
-  const focus = await focusChannelInput(page, kind);
-  if (!focus.ok) return null;
-  await page.waitForTimeout(150);
-  const v = await readChannelField(page);
+  let v = null;
+  await waitUntil(
+    page,
+    async () => {
+      const focus = await focusChannelInput(page, kind);
+      v = focus.ok ? await readChannelField(page) : null;
+      return v !== null && sameName(want, v) && !readsLikeEmpty(v);
+    },
+    { timeout: 350 },
+  );
+  if (v === null) return null;
   await page.keyboard.press("Escape").catch(() => {}); // close any opened dropdown
   return v;
 }
@@ -1397,12 +1455,14 @@ export async function configureTextLabel(page, item, label) {
     const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
     await showAllOptionsTab(page);
-    await page.waitForTimeout(300);
-    if (!(await tagGenericPanel(page))) {
-      await dismissDevicePanel(page);
-      return { ok: false, reason: "no-text-panel" };
-    }
-    const field = await tagTextContentField(page);
+    // (300 ms stood here.) The text box, until it stands at the same place on two looks in a row.
+    // "Nothing to type" is not concluded early from an empty box.
+    const field = await locateSteady(
+      page,
+      async () => ((await tagGenericPanel(page)) ? tagTextContentField(page) : { ok: false, reason: "no-text-panel" }),
+      300,
+      (look) => !(look.value.trim() === want.trim() && readsLikeEmpty(look.value)),
+    );
     if (!field.ok) {
       await dismissDevicePanel(page);
       return { ok: false, reason: field.reason };
@@ -1430,11 +1490,20 @@ export async function configureTextLabel(page, item, label) {
     const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
     read = null;
     if (await openDeviceAt(page, at.x, at.y, { anyDevice: true })) {
-      await page.waitForTimeout(200);
-      if (await tagGenericPanel(page)) {
-        const again = await tagTextContentField(page);
-        if (again.ok) read = again.value;
-      }
+      // (200 ms stood here.) Read until the box shows the text that was typed — what a panel that
+      // has just opened shows is what Gimkit stored. Any other answer only after the whole time.
+      await waitUntil(
+        page,
+        async () => {
+          read = null;
+          if (await tagGenericPanel(page)) {
+            const again = await tagTextContentField(page);
+            if (again.ok) read = again.value;
+          }
+          return read !== null && read.trim() === want.trim() && !readsLikeEmpty(read);
+        },
+        { timeout: 200 },
+      );
     }
     await dismissDevicePanel(page);
     cfgLog(`  [text] want="${want}" readBack=${read === null ? "(could not reopen)" : `"${read}"`} attempt=${attempt}`);
@@ -1480,7 +1549,7 @@ async function setAndVerifyChannel(page, item, channel, kind) {
     const filled = await fillChannelField(page, channel, kind);
     await dismissDevicePanel(page);
     if (filled.unchanged) return { ok: true, channel, read: filled.read, unchanged: true };
-    saved = await reopenAndReadChannel(page, item, kind);
+    saved = await reopenAndReadChannel(page, item, kind, channel);
     await dismissDevicePanel(page);
     // The whole name must be the same, capitals included; a failed reopen (null) is not a pass.
     const ok = saved !== null && sameName(channel, saved);

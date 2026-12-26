@@ -37,6 +37,8 @@ import {
   clickAllOptionsTab,
   showAllOptionsTab,
   allOptionsTabIsSelected,
+  locateSteady,
+  readsLikeEmpty,
   readPropertyPanel,
   openDeviceForConfigure,
   otherPropertiesAnswer,
@@ -1833,6 +1835,111 @@ test("All Options is clicked once per open (it was twice) — and still twice wh
   const unmarked = devicePanelPage({ saved: "", kind: "autocomplete", marksTab: false });
   assert.equal((await configureTriggerChannel(unmarked, device("trigger"), "go")).ok, true);
   assert.deepEqual([unmarked.state.opens, unmarked.state.tabClicks], [2, 4]);
+});
+
+test("a box is clicked once it stands at the same place on two looks in a row, not after a fixed pause", async () => {
+  const looksOf = (list) => {
+    let i = 0;
+    return async () => list[Math.min((i += 1) - 1, list.length - 1)];
+  };
+  const at = (x, y, more = {}) => ({ ok: true, x, y, ...more });
+
+  const still = waitingPage();
+  assert.deepEqual(await locateSteady(still, looksOf([at(1200, 300)]), 300), at(1200, 300));
+  assert.deepEqual(still.waits, [50], "two looks 50 ms apart, where 300 ms stood");
+
+  const moving = waitingPage();
+  assert.deepEqual(await locateSteady(moving, looksOf([{ ok: false, reason: "no-sidebar" }, at(1200, 280), at(1200, 296), at(1200, 300), at(1200, 300)]), 300), at(1200, 300));
+  assert.deepEqual(moving.waits, [50, 50, 50, 50], "not there yet, then still moving: neither is clicked");
+
+  // Never found, or never still: the whole time, and the last look is what the old code would have seen.
+  const missing = waitingPage();
+  assert.deepEqual(await locateSteady(missing, looksOf([{ ok: false, reason: "label-not-found", labels: ["A"] }]), 300), { ok: false, reason: "label-not-found", labels: ["A"] });
+  assert.equal(sum(missing.waits), 300);
+  let y = 0;
+  const restless = waitingPage();
+  const last = await locateSteady(restless, async () => at(1200, (y += 1)), 250);
+  assert.equal(sum(restless.waits), 250);
+  assert.equal(last.y, y, "the last look");
+
+  // A look that would mean "nothing to do" on thin evidence does not end the wait early.
+  const thin = waitingPage();
+  await locateSteady(thin, looksOf([at(1200, 300, { current: "" })]), 300, (look) => !readsLikeEmpty(look.current));
+  assert.equal(sum(thin.waits), 300);
+});
+
+test("an empty box and a switch that is off prove little; a word or a number proves more", () => {
+  for (const thin of ["", "  ", null, undefined, "false", "False", false]) assert.equal(readsLikeEmpty(thin), true, JSON.stringify(thin));
+  for (const solid of ["go", "0", 0, "No", "true", true, "Text here..."]) assert.equal(readsLikeEmpty(solid), false, JSON.stringify(solid));
+});
+
+test("option: after the tab no fixed pause is left — the control is looked at, and the re-check reads until it sees the value", async () => {
+  const page = devicePanelPage({ saved: "0" });
+  assert.equal((await setDeviceOption(page, device("trigger"), { label: "Trigger Delay", value: 2 })).ok, true);
+  const open = [120, 450, 400]; // the click on the device, the look for its panel, the All Options tab
+  assert.deepEqual(page.state.waits, [
+    ...open,
+    50, // the control, twice at the same place (300 ms stood here)
+    150, 60, 120, 300, // typing "2" and leaving the box with Tab: untouched
+    250, // closing the panel
+    ...open,
+    // (250 ms stood here) the first look at the reopened panel reads "2"
+    250, // closing the panel
+  ]);
+});
+
+test("the re-check believes an empty box or a switch that is off only after the whole old pause", async () => {
+  // Clearing a text: the reopened box is empty — which an unfilled box would be too.
+  const cleared = devicePanelPage({ saved: "hello" });
+  assert.deepEqual(await setDeviceOption(cleared, device("button"), { label: "Button Message", value: "" }), { ok: true, read: "", label: "Trigger Delay", kind: "input" });
+  const afterReopen = cleared.state.waits.slice(cleared.state.waits.lastIndexOf(400) + 1, -1);
+  assert.equal(sum(afterReopen), 250, "the whole 250 ms, then the empty box is believed");
+
+  // Already empty and wanted empty: "nothing to write" is concluded at the end of the old 300 ms, not before.
+  const empty = devicePanelPage({ saved: "" });
+  assert.equal((await setDeviceOption(empty, device("button"), { label: "Button Message", value: "" })).unchanged, true);
+  assert.equal(sum(empty.state.waits.slice(3, -1)), 300);
+
+  const off = devicePanelPage({ saved: "true", kind: "switch" });
+  assert.deepEqual([(await setDeviceOption(off, device("trigger"), { label: "Active On Game Start", value: false })).ok, off.state.saved], [true, "false"]);
+  assert.equal(sum(off.state.waits.slice(off.state.waits.lastIndexOf(400) + 1, -1)), 250);
+});
+
+test("channel and text: the re-check ends at the first look that reads what was typed", async () => {
+  const channel = devicePanelPage({ saved: "", kind: "autocomplete" });
+  assert.equal((await configureTriggerChannel(channel, device("trigger"), "go")).ok, true);
+  const open = [120, 450, 400];
+  assert.deepEqual(channel.state.waits, [
+    ...open,
+    50, // the channel box, twice at the same place (250 ms stood here)
+    350, 50, 300, 500, // click into the box, clear it, type, commit by a click on its label: untouched
+    250, // closing the panel
+    ...open,
+    // (200 ms and 150 ms stood here) the first look reads "go"
+  ]);
+
+  const text = devicePanelPage({ saved: "Text here..." });
+  assert.equal((await configureTextLabel(text, device("text", "Hello"), "Hello")).ok, true);
+  assert.deepEqual(text.state.waits, [
+    ...open,
+    50, // the text box, twice at the same place (300 ms stood here)
+    150, 80, 150, 300, // typing and leaving the box with Tab: untouched
+    250,
+    ...open,
+    // (200 ms stood here) the first look reads "Hello"
+    250,
+  ]);
+});
+
+test("channel: a channel Gimkit did not keep is still found, after the whole time the fixed pauses took", async () => {
+  const page = devicePanelPage({ saved: "", kind: "autocomplete", persist: keepsOld });
+  const r = await configureTriggerChannel(page, device("trigger"), "go");
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /^channel-not-persisted: after reopening, the channel is ""/);
+  // First re-check: from after the second open's tab click to the Escape that follows the read.
+  const w = page.state.waits;
+  const secondOpen = w.indexOf(400, w.indexOf(400) + 1);
+  assert.equal(sum(w.slice(secondOpen + 1, secondOpen + 1 + w.slice(secondOpen + 1).findIndex((ms) => ms === 120))), 350, "200 + 150 ms, as before");
 });
 
 test("channel: the same channel is left alone; one that differs only in capitals is retyped", async () => {

@@ -9,7 +9,7 @@
  */
 import { dismissDevicePanel, waitUntil } from "./editor-actions.mjs";
 import { cfgLog } from "./configure-log.mjs";
-import { openDeviceForItem, openDeviceAt, showAllOptionsTab, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
+import { openDeviceForItem, openDeviceAt, showAllOptionsTab, locateSteady, readsLikeEmpty, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
 
 const TRUE_WORDS = ["Yes", "True", "On", "Enabled", "Show", "Visible"];
 const FALSE_WORDS = ["No", "False", "Off", "Disabled", "Hide", "Hidden"];
@@ -285,8 +285,14 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
     const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
     await showAllOptionsTab(page);
-    await page.waitForTimeout(300);
-    const field = await locateOptionField(page, pattern);
+    // (300 ms stood here.) The option's control, until it stands at the same place on two looks
+    // in a row. "Already as wanted" is not concluded early from an empty box or a switch that is off.
+    const field = await locateSteady(
+      page,
+      () => locateOptionField(page, pattern),
+      300,
+      (look) => !(optionShows(value, look.current, look.kind) && readsLikeEmpty(look.current)),
+    );
     if (!field.ok) {
       await dismissDevicePanel(page);
       return { ok: false, reason: field.reason, labels: field.labels };
@@ -310,12 +316,18 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
     let kind = field.kind;
     if (await openDeviceAt(page, at.x, at.y, { anyDevice: true })) {
       await showAllOptionsTab(page);
-      await page.waitForTimeout(250);
-      const again = await locateOptionField(page, pattern);
-      if (again.ok) {
-        read = again.current;
-        kind = again.kind;
-      }
+      // (250 ms stood here.) Read until the control shows the wanted value — what a panel that has
+      // just opened shows is what Gimkit stored. Any other answer only after the whole time.
+      await waitUntil(
+        page,
+        async () => {
+          const again = await locateOptionField(page, pattern);
+          read = again.ok ? again.current : null;
+          if (again.ok) kind = again.kind;
+          return read !== null && optionShows(value, read, kind) && !readsLikeEmpty(read);
+        },
+        { timeout: 250 },
+      );
     }
     await dismissDevicePanel(page);
     const ok = read !== null && optionShows(value, read, kind);
