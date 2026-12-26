@@ -67,6 +67,7 @@ import { BLOCKLY_SHIM } from "../src/editor/blockly-shim.mjs";
 import { probeTarget, probeEditor } from "../src/probe.mjs";
 import { parseProgram, compileBlocks } from "../src/blocks.mjs";
 import { parseScript, Layout } from "../src/index.mjs";
+import { GkcRunner } from "../src/runner.mjs";
 
 // ------------------------------------------------------------------ helpers
 
@@ -1669,6 +1670,38 @@ test("reading a Property panel searches for the sidebar once (it was twice), and
   assert.deepEqual(counts, { search: 1, fields: 1 });
   assert.deepEqual(await readPropertyPanel(page(false)), { ok: false });
   assert.deepEqual(counts, { search: 2, fields: 1 }, "no sidebar: its fields are not read (the tags of an earlier panel could still be around)");
+});
+
+// ------------------------------------------------------------------ the pause between two actions
+group("ui: the pause between two actions of a click run");
+
+test("an action that touched the page is followed by the 350 ms beat; a note or a wait is not", async () => {
+  const waits = [];
+  const keys = [];
+  const page = {
+    async waitForTimeout(ms) {
+      waits.push(ms);
+    },
+    keyboard: { press: async (key) => void keys.push(key) },
+    evaluate: async (fn) => {
+      throw unexpectedScript(fn);
+    },
+  };
+  const runner = new GkcRunner({ page, mode: "ui", verbose: false });
+  assert.equal(runner.dryRun, false, "a click run on a page");
+  const report = await runner.run(
+    [
+      { kind: "note", text: "first" },
+      { kind: "wait", ms: 7 },
+      { kind: "press", key: "e" },
+      { kind: "note", text: "last" },
+    ],
+    { validate: false },
+  );
+  assert.equal(report.failed.length, 0, JSON.stringify(report.failed));
+  assert.deepEqual(keys, ["e"]);
+  // wait: its own 7 ms. press: its own 200 ms, then the beat. The two notes: nothing (each used to cost 350 ms).
+  assert.deepEqual(waits, [7, 200, 350]);
 });
 
 // ------------------------------------------------------------------ probe

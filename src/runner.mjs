@@ -1117,8 +1117,10 @@ export class GkcRunner {
     try {
       for (const a of actions) {
         const r = await this.runOne(a);
-        // The click driver needs a beat between actions that touched the page.
-        if (live && this.mode === "ui" && this.page && !this.aborted && Number.isFinite(r?.ms)) await this.page.waitForTimeout(350);
+        // The click driver needs a beat between actions that touched the page. A note touches
+        // nothing and a wait is a pause already, so neither is followed by one.
+        const touchedPage = Number.isFinite(r?.ms) && a.kind !== "note" && a.kind !== "wait";
+        if (live && this.mode === "ui" && this.page && !this.aborted && touchedPage) await this.page.waitForTimeout(350);
       }
     } catch (err) {
       // The browser or tab went away mid-run: record it, keep what was done.
