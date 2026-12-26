@@ -17,3 +17,10 @@ browser-profile/
 Thumbs.db
 .vscode/
 .idea/
+
+# Browser build of the SDK (node scripts/build-extension.mjs)
+extension/dist/
+extension/generated/
+
+# Working copies made by coding agents
+.claude/worktrees/

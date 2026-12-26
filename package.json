@@ -24,7 +24,9 @@
     "repl": "node src/cli.mjs repl",
     "repl:dry": "node src/cli.mjs repl --dry-run",
     "docs:devices": "node scripts/make-device-docs.mjs",
-    "docs:devices:check": "node scripts/make-device-docs.mjs --check"
+    "docs:devices:check": "node scripts/make-device-docs.mjs --check",
+    "build:extension": "node scripts/build-extension.mjs",
+    "test:extension": "node scripts/test-extension.mjs"
   },
   "dependencies": {
     "playwright": "^1.52.0"

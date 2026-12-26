@@ -856,6 +856,49 @@ with a sentence that shows the call to write, for example
 `trigger() needs the trigger's name and the channel it listens to, for example map.trigger("Gate", "start", "r0c1")`.
 Nothing is sent and nothing on the map changes.
 
+## In a browser extension: a build menu in the editor
+
+The SDK can also run **inside the editor page**, with no terminal and no second browser.
+
+```
+npm run build:extension
+```
+
+writes `extension/dist/gkc-builder.js`: the parser, the check, the direct driver and a small
+menu as one plain script (about 1 MB; the bundler, esbuild, is fetched by `npx`). A browser
+extension loads it as a content script in the page's own world:
+
+```json
+"content_scripts": [
+  { "matches": ["*://*.gimkit.com/*"], "js": ["gkc-builder.js"], "run_at": "document_idle", "world": "MAIN" }
+]
+```
+
+`node scripts/build-extension.mjs --out <folder>` also copies the file into that folder (an
+unpacked extension). After that:
+
+1. Open one of your maps in the Creative editor. A **🧱 Build** button appears bottom-left
+   (drag it anywhere; the place is remembered). It is only there on a map you can edit.
+2. Click it and paste a `.gkc` script — or a JSON map — into the box.
+3. **Check** says what the script would do and lists mistakes with their line. **Build**
+   (or Ctrl+Enter) checks, builds, and saves the map; the log shows each step, as `gkc run` does.
+
+What to know:
+
+- It is the same check and the same driver as `gkc run`, so running a script again changes
+  nothing, and everything in [Limits](#limits) holds here too.
+- A game must not be running; the status line of the menu says when one is.
+- What is typed in the box stays in the box: the editor's hotkeys do not see it.
+- The box and the open/closed state are kept in the browser (`localStorage`) across reloads.
+- Not in the menu: the click driver, the simulator, test games, `screenshot`.
+- For other scripts on the page there is `window.__gkcBuilder`:
+  `await __gkcBuilder.check(text)`, `await __gkcBuilder.build(text)`, `await __gkcBuilder.status()`.
+
+`npm run test:extension` tries the menu in a real (headless) browser against the stand-in
+editor: paste, Check, Build, Build again, mistakes, a JSON map, typing. It was also tried on the
+real editor: Check and Build of `examples/demo.gkc`, a new Trigger with block code and a
+Property built in half a second, and typing in the box left the editor alone.
+
 ## Environment variables
 
 None of these is needed. They change where the SDK looks and how long it waits. Flags on the
@@ -1052,6 +1095,7 @@ npm run docs:devices
 | `src/catalog.mjs`, `src/data/catalog.json` | Gimkit's tables of devices, options and blocks |
 | `src/runner.mjs`, `src/direct/`, `src/actions.mjs`, `src/editor/` | the check and the run; the direct driver and the stand-in editor; the click driver |
 | `src/simulate.mjs` | the simulator |
+| `extension/`, `scripts/build-extension.mjs`, `scripts/test-extension.mjs` | the build menu for a browser extension: its logic, its menu, the stand-ins for Node's modules, the build and its browser test |
 | `test/` | the tests |
 
 ## License
