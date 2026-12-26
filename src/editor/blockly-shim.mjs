@@ -10,13 +10,19 @@
  *
  *   getMainWorkspace()  the open workspace (null when no block-code editor is open)
  *   Blocks              { type: true } for every type in the workspace's toolbox
- *   hiddenTypes         registered types missing from the toolbox (never used: see below)
  *   INPUT_VALUE         1 (Blockly ConnectionType.INPUT_VALUE)
  *   utils.xml           createElement for mutations
  *   toolbox             [{ name, types }] as shown in the editor's categories
  *
- * Variable blocks are never instantiated for discovery: newBlock("variables_set")
- * silently creates a workspace variable named "item".
+ * Nothing is created in the workspace to find things out. (It used to try seven block types
+ * that are registered but not in the toolbox — math_modulo, logic_negate, … — on every call,
+ * to fill a list nothing read: each try that worked made and removed a block in the user's
+ * block code. Those types are not offered to the builder: live Gimkit (2026-12-07) never
+ * runs a block code that contains math_modulo.)
+ *
+ * The workspace found for an editor is remembered on that editor's own element: Blockly makes
+ * one ".injectionDiv" per workspace and removes it together with the workspace, so the walk
+ * through React's state happens once per opened editor instead of on every call.
  */
 export const BLOCKLY_SHIM = `
 function gkcBlockly() {
@@ -29,6 +35,20 @@ function gkcBlockly() {
       const r = d.getBoundingClientRect();
       return r.width > 50 && r.height > 50;
     });
+    // The workspace remembered for this editor element — if it still is one, and still this element's.
+    const recall = (div) => {
+      const known = div.__gkcWorkspace;
+      if (!known || typeof known.getAllBlocks !== "function" || typeof known.newBlock !== "function") return null;
+      try {
+        const svg = typeof known.getParentSvg === "function" ? known.getParentSvg() : null;
+        if (svg && typeof div.contains === "function" && !div.contains(svg)) return null;
+      } catch (e) { return null; }
+      return known;
+    };
+    const remember = (div, found) => {
+      try { div.__gkcWorkspace = found; } catch (e) {}
+      return found;
+    };
     const seen = new Set();
     const scan = (o, depth) => {
       if (!o || typeof o !== "object" || depth > 4 || seen.has(o)) return null;
@@ -48,6 +68,8 @@ function gkcBlockly() {
       return null;
     };
     for (const div of divs) {
+      const known = recall(div);
+      if (known) return known;
       for (let el = div; el; el = el.parentElement) {
         const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
         if (!fk) continue;
@@ -56,13 +78,13 @@ function gkcBlockly() {
           let i = 0;
           while (s && i < 40) {
             const r = scan(s.memoizedState, 0);
-            if (r && r.injectionDiv === div) return r;
-            if (r && !r.injectionDiv) return r;
+            if (r && r.injectionDiv === div) return remember(div, r);
+            if (r && !r.injectionDiv) return remember(div, r);
             s = s.next;
             i += 1;
           }
           const r = scan(f.memoizedProps, 0);
-          if (r) return r;
+          if (r) return remember(div, r);
         }
       }
     }
@@ -72,7 +94,6 @@ function gkcBlockly() {
   const ws = findWs();
   const toolbox = [];
   const Blocks = {};
-  const hiddenTypes = [];
   if (ws) {
     const walk = (n, cat) => {
       if (!n) return;
@@ -89,15 +110,6 @@ function gkcBlockly() {
     };
     const lt = ws.options && ws.options.languageTree;
     walk(lt && (lt.contents || lt), null);
-    // Registered but NOT in the toolbox (math_modulo "remainder of", logic_negate, …):
-    // the editor accepts and saves them, but live Gimkit (2026-12-07) never runs a block
-    // code that contains math_modulo — the whole program is dead. So they are listed
-    // for diagnosis only and never offered to the builder.
-    const extras = ["math_modulo", "logic_negate", "logic_ternary", "math_constrain", "text_isEmpty", "controls_repeat_ext", "controls_whileUntil"];
-    for (const t of extras) {
-      if (Blocks[t]) continue;
-      try { const b = ws.newBlock(t); b.dispose(false); hiddenTypes.push(t); } catch (e) {}
-    }
   }
   return {
     shim: true,
@@ -105,7 +117,6 @@ function gkcBlockly() {
     getMainWorkspace: () => ws,
     Blocks,
     toolbox,
-    hiddenTypes,
     INPUT_VALUE: 1,
     NEXT_STATEMENT: 3,
     utils: { xml: { createElement: (tag) => document.createElementNS("https://developers.google.com/blockly/xml", tag) } },

@@ -63,6 +63,7 @@ import {
   describeAction,
   normalizeDeviceType,
 } from "../src/actions.mjs";
+import { BLOCKLY_SHIM } from "../src/editor/blockly-shim.mjs";
 import { probeTarget, probeEditor } from "../src/probe.mjs";
 import { parseProgram, compileBlocks } from "../src/blocks.mjs";
 import { parseScript, Layout } from "../src/index.mjs";
@@ -1248,6 +1249,89 @@ test("with no block editor open the page answers: no workspace", async () => {
   assert.equal(await countWorkspaceBlocks(page), 0);
   const r = await buildProgramInWorkspace(page, compileProgram());
   assert.deepEqual([r.ok, r.reason], [false, "no-workspace"]);
+});
+
+// ------------------------------------------------------------------ finding Gimkit's Blockly
+group("ui: finding the open block editor's workspace (live Gimkit has no window.Blockly API)");
+
+/**
+ * What the live page offers: no usable window.Blockly, and an ".injectionDiv" whose React
+ * state holds the workspace. Counts how often React's state is read and how many blocks the
+ * helper tries to make. `registered`: block types newBlock accepts.
+ */
+function liveBlocklyPage({ registered = ["math_modulo", "logic_negate", "controls_if"] } = {}) {
+  const calls = { stateReads: 0, newBlock: 0 };
+  const editor = () => {
+    const div = { getBoundingClientRect: () => ({ width: 900, height: 600 }), parentElement: null, contains: (node) => node === div.svg };
+    div.svg = { name: "blocklySvg" };
+    const ws = {
+      getAllBlocks: () => [],
+      newBlock(type) {
+        calls.newBlock += 1;
+        if (!registered.includes(type)) throw new Error(`unknown block type ${type}`);
+        return { dispose() {} };
+      },
+      getParentSvg: () => div.svg,
+      options: { languageTree: { contents: [{ kind: "category", name: "Logic", contents: [{ kind: "block", type: "controls_if" }] }, { kind: "category", name: "Variables", custom: "VARIABLE" }] } },
+    };
+    const hook = { next: null };
+    Object.defineProperty(hook, "memoizedState", {
+      enumerable: true,
+      get() {
+        calls.stateReads += 1;
+        return { current: ws };
+      },
+    });
+    div.__reactFiber$test = { memoizedState: hook, memoizedProps: {}, return: null };
+    return { div, ws };
+  };
+  const page = { calls, editors: [editor()], editor };
+  const document = { querySelectorAll: (sel) => (sel === ".injectionDiv" ? page.editors.map((e) => e.div) : []) };
+  page.blockly = () => new Function("window", "document", `${BLOCKLY_SHIM}\nreturn gkcBlockly();`)({ Blockly: { Msg: {} } }, document);
+  return page;
+}
+
+test("the workspace is found through React's state, and no block is made in it to find things out", () => {
+  const page = liveBlocklyPage();
+  const B = page.blockly();
+  assert.equal(B.shim, true);
+  assert.equal(B.getMainWorkspace(), page.editors[0].ws);
+  assert.deepEqual(Object.keys(B.Blocks).sort(), ["controls_if", "math_change", "variables_get", "variables_set"]);
+  assert.deepEqual(B.toolbox.map((c) => [c.name, c.types]), [["Logic", ["controls_if"]], ["Variables", []]]);
+  assert.equal(page.calls.newBlock, 0, "it used to try 7 block types on every call; 2 of them really made a block in the user's block code");
+  assert.ok(!("hiddenTypes" in B), "the list those tries filled was read by nothing");
+});
+
+test("the walk through React's state happens once per opened editor, not on every call", () => {
+  const page = liveBlocklyPage();
+  page.blockly();
+  const first = page.calls.stateReads;
+  assert.ok(first > 0, "the first call has to search");
+  for (let i = 0; i < 4; i += 1) assert.equal(page.blockly().getMainWorkspace(), page.editors[0].ws);
+  assert.equal(page.calls.stateReads, first, "workspace poll, count, build, count: no new search");
+
+  // Another block code is opened: Blockly makes a new element for it, and that one is searched.
+  page.editors = [page.editor()];
+  assert.equal(page.blockly().getMainWorkspace(), page.editors[0].ws);
+  assert.ok(page.calls.stateReads > first, "a new editor element is not answered from memory");
+});
+
+test("a remembered workspace is used only while it is still that element's; no editor, no workspace", () => {
+  const page = liveBlocklyPage();
+  const { div, ws } = page.editors[0];
+  page.blockly();
+  const first = page.calls.stateReads;
+  div.svg = { name: "another svg" }; // the workspace's own drawing is no longer inside this element
+  ws.getParentSvg = () => ({ name: "gone" });
+  page.blockly();
+  assert.ok(page.calls.stateReads > first, "searched again instead of trusting the old answer");
+
+  div.__gkcWorkspace = { not: "a workspace" };
+  assert.equal(page.blockly().getMainWorkspace(), ws, "something else under that name is ignored");
+
+  page.editors = [];
+  assert.equal(page.blockly().getMainWorkspace(), null);
+  assert.deepEqual(page.blockly().Blocks, {});
 });
 
 // ------------------------------------------------------------------ scripted device panel
