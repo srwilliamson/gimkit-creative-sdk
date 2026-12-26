@@ -36,6 +36,8 @@ import {
   textFailure,
   clickAllOptionsTab,
   readPropertyPanel,
+  openDeviceForConfigure,
+  otherPropertiesAnswer,
   configureTextLabel,
   configureTriggerChannel,
   configureButtonChannel,
@@ -101,6 +103,17 @@ async function withFakeClock(fn) {
     return await fn(clock);
   } finally {
     Date.now = real;
+  }
+}
+
+/** Run `fn` with the terminal silenced (the click driver prints one line for every Property it sets up). */
+async function quietly(fn) {
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.log = log;
   }
 }
 
@@ -1670,6 +1683,104 @@ test("reading a Property panel searches for the sidebar once (it was twice), and
   assert.deepEqual(counts, { search: 1, fields: 1 });
   assert.deepEqual(await readPropertyPanel(page(false)), { ok: false });
   assert.deepEqual(counts, { search: 2, fields: 1 }, "no sidebar: its fields are not read (the tags of an earlier panel could still be around)");
+});
+
+// ------------------------------------------------------------------ which Property is the one that is meant
+group("ui: a Property without a name is the one that is meant only on the exact spot");
+
+/**
+ * A fake map of Property devices: [{ x, y, name }]. A click opens the first Property whose
+ * spot is within 20 px each way, and its panel shows that Property's name ("" = not named yet).
+ * It has no keyboard to type with: opening must not write anything.
+ */
+function propertyMapPage(devices) {
+  const s = { open: null, opened: [], escapes: 0 };
+  const hit = (x, y) => devices.find((d) => Math.abs(x - d.x) <= 20 && Math.abs(y - d.y) <= 20) || null;
+  return {
+    state: s,
+    async waitForTimeout() {},
+    getByRole: () => ({ first() { return this; }, count: async () => 0 }),
+    locator: () => ({}),
+    mouse: {
+      async click(x, y) {
+        if (s.open) return;
+        s.open = hit(x, y);
+        if (s.open) s.opened.push(s.open.name);
+      },
+    },
+    keyboard: {
+      async press(key) {
+        if (key !== "Escape") throw new Error(`the fake Property map has no "${key}" key: nothing may be typed`);
+        s.escapes += 1;
+        s.open = null;
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return false; // a Property panel has no "All Options" tab
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: !!s.open };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      if (src.includes("data-gkc-device-panel]")) return s.open ? { found: true, x: 1100, y: 80, w: 360, h: 640 } : { found: false };
+      if (src.includes("data-gkc-name-input")) return s.open ? { ok: true, hasName: true, hasDefault: true, name: s.open.name, type: "Number", value: "0", scope: "global" } : { ok: false };
+      if (src.includes("slice(0, 2500)")) return !!s.open; // "is a Property panel open"
+      if (src.includes('querySelectorAll("h5")')) return s.open ? PANELS.Property : [];
+      throw unexpectedScript(fn);
+    },
+  };
+}
+const propertyItem = (name) => ({ type: "property", name, configureAt: { x: 400, y: 300 }, placeAt: { x: 400, y: 300 } });
+
+test("on the exact spot a Property with no name yet is the one just placed there (as before)", async () => {
+  const fresh = propertyMapPage([{ x: 400, y: 300, name: "" }]);
+  assert.deepEqual(await openDeviceForConfigure(fresh, propertyItem("score")), { ok: true, method: "coords", click: { x: 400, y: 300 } });
+
+  const own = propertyMapPage([{ x: 400, y: 300, name: "Score" }]);
+  assert.equal((await openDeviceForConfigure(own, propertyItem("score"))).method, "coords", "its own name, whatever the capitals");
+});
+
+test("next to the spot a Property with no name yet is a neighbour: it is not taken (it was, and got this name)", async () => {
+  // The click on d2's spot opens d1; 36 px to the right stands a Property that has no name yet.
+  const page = propertyMapPage([
+    { x: 400, y: 300, name: "d1" },
+    { x: 436, y: 300, name: "" },
+  ]);
+  const r = await openDeviceForConfigure(page, propertyItem("d2"));
+  assert.equal(r.ok, false);
+  assert.match(r.method, /^wrong-device: no Property called "d2" opens at \(400,300\)/);
+  assert.match(r.method, /open "d1", and one that has no name yet\./);
+  assert.ok(page.state.opened.includes(""), "the unnamed neighbour did answer a click — and was passed by");
+  assert.equal(page.state.open, null, "nothing is left open");
+});
+
+test("the whole command fails in words, once, and writes nothing into the neighbour", async () => {
+  const page = propertyMapPage([
+    { x: 400, y: 300, name: "d1" },
+    { x: 436, y: 300, name: "" },
+  ]);
+  const r = await quietly(() => executeAction(page, { kind: "property", name: "d2", default: 0, x: 400, y: 300 }));
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /^wrong-device: no Property called "d2" opens at \(400,300\)/, "the runner does not repeat a wrong-device failure");
+  assert.match(r.detail, /give them more room \(a larger layout gap\), or run without --ui/);
+});
+
+test("next to the spot the Property that shows the wanted name is still found", async () => {
+  const page = propertyMapPage([
+    { x: 400, y: 300, name: "d1" },
+    { x: 436, y: 300, name: "D2" },
+  ]);
+  const r = await openDeviceForConfigure(page, propertyItem("d2"));
+  assert.deepEqual([r.ok, r.method], [true, "spiral"]);
+  assert.equal(page.state.open.name, "D2", "left open for the caller to set up");
+});
+
+test("nothing opens anywhere near: no-panel, as before; the sentence names what did answer", async () => {
+  assert.deepEqual(await openDeviceForConfigure(propertyMapPage([]), propertyItem("score")), { ok: false, method: "no-panel" });
+  // Only an unnamed Property beside an empty spot: it could be anyone's.
+  const beside = propertyMapPage([{ x: 436, y: 300, name: "" }]);
+  const r = await openDeviceForConfigure(beside, propertyItem("score"));
+  assert.equal(r.ok, false);
+  assert.match(r.method, /close by open one that has no name yet\. A Property without a name is only taken as "score" on the exact spot/);
+  assert.match(otherPropertiesAnswer("b", { x: 1, y: 2 }, ["a", "c"]), /^wrong-device: no Property called "b" opens at \(1,2\) — the clicks there and close by open "a", "c"\./);
 });
 
 // ------------------------------------------------------------------ the pause between two actions

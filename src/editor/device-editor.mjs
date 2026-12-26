@@ -547,12 +547,21 @@ async function readOpenedPanelName(page) {
  * for when another device answers there. (Which device this is, is decided without regard
  * to capitals: a Property called "Score" at this spot is the one to rename to "score".
  * Whether the name was SAVED as asked is checked exactly, later.)
+ *
+ * A Property that has no name yet is taken as the one that is meant ONLY on the exact spot:
+ * there it is the Property the script has just placed. Next to the spot it is a neighbour that
+ * has not been named yet — naming it would give every Property in that column the name of the
+ * one before it — so around the spot only a panel that shows the wanted name is accepted.
+ *
+ * Resolves to { ok, method }: "coords", "spiral", "no-panel" (nothing opened), or a sentence
+ * starting with "wrong-device" when only other Properties answered there.
  */
 export async function openDeviceForConfigure(page, item, { takenNames = new Set() } = {}) {
   const label = item.name || item.label;
   const anchor = item.configureAt || item.placeAt || { x: 400, y: 400 };
   const { x: baseX, y: baseY } = anchor;
   const want = (label || "").toLowerCase();
+  const seen = new Set(); // names of the other Properties that answered ("" for one without a name)
 
   // (openDeviceAt closes whatever is open before it clicks.)
   if (await openDeviceAt(page, baseX, baseY)) {
@@ -576,6 +585,7 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
     } else {
       log(`  Coords hit "${got}" not "${label}" — spiral search`);
     }
+    seen.add(got);
     await dismissDevicePanel(page);
   }
 
@@ -583,7 +593,6 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
   let baseXClamped = baseX;
   if (baseXClamped > vp.width * 0.52) baseXClamped = Math.round(vp.width * 0.38);
 
-  const seen = new Set();
   let opens = 0;
   const MAX_OPENS = 14; // cap so a missing device fails fast instead of looping
 
@@ -599,9 +608,17 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
     if (!(await isDevicePanelOpen(page))) continue;
 
     opens += 1;
-    const got = await readOpenedPanelName(page);
-    if (got && got !== want && !isPlaceholderName(got)) {
-      seen.add(got);
+    let got = await readOpenedPanelName(page);
+    // "No name" now turns a panel away, so it is not taken from a panel that is still drawing.
+    for (let i = 0; i < 6 && !got; i += 1) {
+      await page.waitForTimeout(50);
+      got = await readOpenedPanelName(page);
+    }
+    const unnamed = !got || isPlaceholderName(got);
+    // Off the exact spot the wanted name decides. (Without a wanted name there is nothing to go by but "has none".)
+    const isTarget = want ? got === want : unnamed;
+    if (!isTarget) {
+      seen.add(unnamed ? "" : got);
       await dismissDevicePanel(page);
       if (opens >= MAX_OPENS) break;
       continue;
@@ -613,9 +630,21 @@ export async function openDeviceForConfigure(page, item, { takenNames = new Set(
   }
 
   cfgLog(
-    `  open "${label}" FAIL: no panel after spiral around (${baseXClamped},${baseY}); saw [${[...seen].join(", ")}]`,
+    `  open "${label}" FAIL: no panel after spiral around (${baseXClamped},${baseY}); saw [${[...seen].map((n) => n || "(no name)").join(", ")}]`,
   );
-  return { ok: false, method: "no-panel" };
+  if (!seen.size) return { ok: false, method: "no-panel" };
+  return { ok: false, method: otherPropertiesAnswer(label, { x: baseX, y: baseY }, [...seen]) };
+}
+
+/**
+ * Why a Property could not be opened although Property panels did open there, in words.
+ * `names`: the names those panels showed ("" for a Property without a name). Starts with
+ * "wrong-device": the runner does not repeat such an action (the same panels would answer).
+ */
+export function otherPropertiesAnswer(label, at, names) {
+  const named = names.filter(Boolean).map((n) => `"${n}"`);
+  const shown = [...named, ...(names.some((n) => !n) ? [`${named.length ? "and " : ""}one that has no name yet`] : [])].join(", ");
+  return `wrong-device: no Property called "${label}" opens at (${at.x},${at.y}) — the clicks there and close by open ${shown}. A Property without a name is only taken as "${label}" on the exact spot. Devices that stand close together answer each other's clicks: give them more room (a larger layout gap), or run without --ui — the direct driver finds a device by its name`;
 }
 
 // ---------------------------------------------------------------- is this the device that was meant?
