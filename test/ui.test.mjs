@@ -21,7 +21,7 @@ import { group, test, assert } from "./harness.mjs";
 import { envNumber, CONFIG } from "../src/editor/config.mjs";
 import { rotateLogIfLarge } from "../src/editor/configure-log.mjs";
 import { GKC, parseMapId } from "../src/editor/gkc-knowledge.mjs";
-import { chooseDeviceResult, isDeviceResult } from "../src/editor/editor-actions.mjs";
+import { chooseDeviceResult, isDeviceResult, waitUntil } from "../src/editor/editor-actions.mjs";
 import { headingsFit } from "../src/editor/device-editor.mjs";
 import { findDevice as findCatalogDevice } from "../src/catalog.mjs";
 import { cdpEndpoint } from "../src/editor/browser-launch.mjs";
@@ -104,6 +104,76 @@ async function withFakeClock(fn) {
 function unexpectedScript(fn) {
   return new Error(`fake page: a page script this test does not expect: ${String(fn).replace(/\s+/g, " ").slice(0, 100)}`);
 }
+
+// ------------------------------------------------------------------ looking instead of sleeping
+group("ui: waiting until the page shows something (instead of a fixed sleep)");
+
+/** A page that only counts the pauses it is asked for. With `clock`, a pause also lets that much time pass. */
+function waitingPage(clock = null) {
+  const waits = [];
+  return {
+    waits,
+    async waitForTimeout(ms) {
+      waits.push(ms);
+      if (clock) clock.now += ms;
+    },
+  };
+}
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+
+test("it answers at once when the page is ready, and as soon as it becomes ready", async () => {
+  const ready = waitingPage();
+  assert.equal(await waitUntil(ready, async () => "open", { timeout: 570 }), "open", "the answer of the test is handed on");
+  assert.deepEqual(ready.waits, [], "nothing to wait for");
+
+  const soon = waitingPage();
+  let looks = 0;
+  assert.equal(await waitUntil(soon, async () => (looks += 1) >= 3, { timeout: 570, every: 50 }), true);
+  assert.equal(looks, 3);
+  assert.deepEqual(soon.waits, [50, 50], "two short pauses instead of the whole 570 ms");
+});
+
+test("when the answer stays no it waits the whole time — no less, no more — and looks once more at the end", async () => {
+  const page = waitingPage();
+  let looks = 0;
+  const answer = await waitUntil(page, async () => ((looks += 1), false), { timeout: 570, every: 50 });
+  assert.equal(answer, false);
+  assert.equal(sum(page.waits), 570, "exactly the sleep it replaces");
+  assert.ok(page.waits.every((ms) => ms > 0 && ms <= 50), String(page.waits));
+  assert.equal(looks, page.waits.length + 1, "one look before each pause and a last one after the last");
+
+  const none = waitingPage();
+  let once = 0;
+  assert.equal(await waitUntil(none, async () => ((once += 1), null), { timeout: 0 }), null);
+  assert.deepEqual([once, none.waits.length], [1, 0], "no time allowed: one look, no pause");
+});
+
+test("on a slow page the last look starts when the old sleep would have ended, and nothing is added after it", async () => {
+  await withFakeClock(async (clock) => {
+    const page = waitingPage(clock);
+    const t0 = clock.now;
+    const lookStarts = [];
+    // Every look takes 40 ms of the page's time.
+    const slowNo = async () => {
+      lookStarts.push(clock.now - t0);
+      clock.now += 40;
+      return false;
+    };
+    assert.equal(await waitUntil(page, slowNo, { timeout: 570, every: 50 }), false);
+    assert.equal(lookStarts.at(-1), 570, "the old code slept 570 ms and then looked once: this last look is that look");
+    assert.equal(clock.now - t0, 610, "570 ms and that one look — what the fixed sleep cost");
+    assert.ok(lookStarts.slice(0, -1).every((t) => t < 570));
+
+    // A page that becomes ready at 200 ms is used at the first look after that.
+    const t1 = clock.now;
+    const readyAt200 = async () => {
+      clock.now += 40;
+      return clock.now - t1 >= 200;
+    };
+    assert.equal(await waitUntil(waitingPage(clock), readyAt200, { timeout: 570, every: 50 }), true);
+    assert.ok(clock.now - t1 < 320, `ready after 200 ms, used ${clock.now - t1} ms after the start`);
+  });
+});
 
 // ------------------------------------------------------------------ settings
 group("ui: settings from the environment");

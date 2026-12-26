@@ -53,6 +53,37 @@ export async function clickAt(page, x, y) {
   await page.waitForTimeout(120);
 }
 
+/**
+ * Look instead of sleeping: wait until `test()` answers yes, for at most `timeout` ms.
+ * Resolves to the last answer — a yes as soon as there was one, a no when the time ran out.
+ *
+ * It stands where a fixed `waitForTimeout(timeout)` was followed by one look. A page that is
+ * ready early is not kept waiting. A page that needs the whole time gets the whole time: the
+ * last look starts when the old sleep would have ended, never before — so a "no" costs what
+ * it cost before, and a slow page is treated no worse than it was.
+ *
+ * `every` is the pause between two looks. Time is counted by the clock and by the pauses
+ * asked for, whichever is further on, so the wait also ends on a test page whose pauses
+ * take no time at all.
+ */
+export async function waitUntil(page, test, { timeout = 500, every = 50 } = {}) {
+  const step = Math.max(1, every);
+  const started = Date.now();
+  let paused = 0;
+  const elapsed = () => Math.max(Date.now() - started, paused);
+  for (;;) {
+    const lookedAt = elapsed();
+    const answer = await test();
+    if (answer || lookedAt >= timeout) return answer;
+    const now = elapsed();
+    const left = Math.max(0, timeout - now);
+    // No room for another whole look before the end: wait for the end, and look once more there.
+    const pause = left <= step + (now - lookedAt) ? left : step;
+    if (pause > 0) await page.waitForTimeout(pause);
+    paused += pause;
+  }
+}
+
 export async function clickTextForce(page, patterns) {
   const list = Array.isArray(patterns) ? patterns : [patterns];
   for (const pattern of list) {
