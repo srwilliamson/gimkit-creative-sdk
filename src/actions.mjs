@@ -29,7 +29,7 @@ import {
   expectDevice,
   wrongDevicePanel,
 } from "./editor/device-editor.mjs";
-import { ensureBlockWorkspace, openBlocksTab, countWorkspaceBlocks, buildProgramInWorkspace } from "./editor/block-code.mjs";
+import { ensureBlockWorkspace, openBlocksTab, waitForBlocksList, countWorkspaceBlocks, buildProgramInWorkspace } from "./editor/block-code.mjs";
 import { setDeviceOption } from "./editor/device-options.mjs";
 import { parseProgram, formatProgram, estimateBlockCount, compileBlocks } from "./blocks.mjs";
 import { allDevices, findDevice, findOptions, requireOption, coerceOptionValue, defaultOptions, defaultEvent, deviceTypeWords } from "./catalog.mjs";
@@ -425,7 +425,8 @@ const executors = {
       await dismissDevicePanel(page);
       return { ok: false, detail: "no-blocks-tab: this device shows no Blocks tab — it has no block code (put the code on a Trigger), or another device answered at this position" };
     }
-    await page.waitForTimeout(500);
+    // (A fixed 500 ms stood here.) On as soon as the list of block codes is there and holds still.
+    await waitForBlocksList(page, 500);
     const ws = await ensureBlockWorkspace(page, { event, deviceName: a.name });
     if (!ws.ok) {
       await dismissDevicePanel(page);

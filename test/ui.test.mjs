@@ -48,6 +48,7 @@ import {
   testFlags,
   ensureBlockWorkspace,
   openBlocksTab,
+  waitForBlocksList,
   LOAD_WORKSPACE_SOURCE,
   buildProgramInWorkspace,
   countWorkspaceBlocks,
@@ -1448,6 +1449,139 @@ test("a remembered workspace is used only while it is still that element's; no e
   page.editors = [];
   assert.equal(page.blockly().getMainWorkspace(), null);
   assert.deepEqual(page.blockly().Blocks, {});
+});
+
+// ------------------------------------------------------------------ the blocks command, start to end
+group("ui: the blocks command waits for the list of block codes, not for a fixed time");
+
+/** A page whose Blocks list looks like each of `snapshots` in turn (the last one from then on); null = no list shown. */
+function blocksListPage(snapshots) {
+  const waits = [];
+  let i = 0;
+  return {
+    waits,
+    looks: () => i,
+    async evaluate() {
+      const now = snapshots[Math.min(i, snapshots.length - 1)];
+      i += 1;
+      return now;
+    },
+    async waitForTimeout(ms) {
+      waits.push(ms);
+    },
+  };
+}
+const LIST = "Create a new block@1100,200,300,24|When triggered...@1100,240,300,60";
+
+test("the list is used once it is there and looks the same twice in a row", async () => {
+  const steady = blocksListPage([LIST]);
+  assert.equal(await waitForBlocksList(steady, 500), true);
+  assert.deepEqual(steady.waits, [100], "one short pause between two looks, where 500 ms stood");
+
+  const drawing = blocksListPage([null, "Create a new block@1100,260,300,24", LIST, LIST]);
+  assert.equal(await waitForBlocksList(drawing, 500), true);
+  assert.deepEqual(drawing.waits, [100, 100, 100], "not shown yet, then still moving: neither is taken");
+});
+
+test("a list that never shows, or never holds still, gets the whole 500 ms — as the fixed pause gave it", async () => {
+  const none = blocksListPage([null]);
+  assert.equal(await waitForBlocksList(none, 500), false);
+  assert.equal(sum(none.waits), 500);
+
+  let n = 0;
+  const restless = { waits: [], evaluate: async () => `Create a new block@1100,${(n += 1)},300,24`, waitForTimeout: async (ms) => void restless.waits.push(ms) };
+  assert.equal(await waitForBlocksList(restless, 500), false);
+  assert.equal(sum(restless.waits), 500);
+
+  const broken = { waits: [], evaluate: async () => Promise.reject(new Error("page is navigating")), waitForTimeout: async (ms) => void broken.waits.push(ms) };
+  assert.equal(await waitForBlocksList(broken, 500), false, "a look that fails is a no, not an error");
+});
+
+/**
+ * A fake Trigger at (400,300) with a Blocks tab. A click on the device opens its panel, the
+ * "Blocks" card shows the list of block codes, a card in it opens the editor (a fake Blockly
+ * workspace), and each Escape closes one of them. `existing`: the Trigger has a block code already.
+ */
+function triggerWithBlocksPage({ defs, existing = false } = {}) {
+  const BLOCKS_TAB = { x: 1210, y: 80 };
+  const CARD = { x: 1250, y: 400 };
+  const ws = fakeWorkspace(defs);
+  const s = { panel: false, list: false, editor: false, waits: [], keys: [], cards: [] };
+  const blockly = { Blocks: {}, getMainWorkspace: () => (s.editor ? ws : null) };
+  const texts = () => (existing ? ["Edit an existing block", "When triggered...", "ellipsis", "Create a new block", "+500 memory"] : ["Create a new block", "+500 memory", "When triggered..."]);
+  return {
+    state: s,
+    ws,
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
+    getByRole: () => ({ first() { return this; }, count: async () => 0 }),
+    mouse: {
+      async click(x, y) {
+        if (!s.panel && x === 400 && Math.abs(y - 300) <= 8) s.panel = true;
+        else if (s.panel && x === BLOCKS_TAB.x && y === BLOCKS_TAB.y) s.list = true;
+        else if (s.list && !s.editor && x === CARD.x && y === CARD.y) s.editor = true;
+      },
+    },
+    keyboard: {
+      async press(key) {
+        s.keys.push(key);
+        if (key !== "Escape") return;
+        if (s.editor) s.editor = false;
+        else s.panel = s.list = false;
+      },
+    },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (arg && typeof arg === "object" && "shim" in arg) return runAsPageScript(fn, arg, { window: { Blockly: blockly }, document: { querySelector: () => null, querySelectorAll: () => [] } });
+      if (arg && typeof arg === "object" && "matcherSource" in arg) return s.panel; // the "All Options" tab
+      if (arg && typeof arg === "object" && "section" in arg) {
+        if (!s.list || s.editor || (arg.section === "existing" && !existing)) return null;
+        if (!new RegExp(arg.src, arg.flags).test("When triggered...")) return null;
+        s.cards.push(arg.section);
+        return { ...CARD, area: 3000, t: "When triggered..." };
+      }
+      if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: s.editor, deviceDetailOpen: s.panel };
+      if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
+      if (src.includes("edit wire")) return s.panel;
+      if (src.includes('querySelectorAll("h5")')) return s.panel ? PANELS.Trigger : [];
+      if (src.includes("blocks$")) return s.panel ? { ...BLOCKS_TAB, area: 900 } : null;
+      if (src.includes("edit an existing block|create a new block")) return s.list && !s.editor ? texts().join("|") : null;
+      if (src.includes("out.length >= 80")) return s.list ? texts() : [];
+      throw unexpectedScript(fn);
+    },
+  };
+}
+const TRIGGER_CODE = 'broadcast "win"';
+const compileTriggerCode = () => compileBlocks(parseProgram(TRIGGER_CODE, { lint: false }), { device: "Trigger", propTypes: null });
+
+test("blocks on a Trigger: opened, its block code created, the program built into it, everything closed again", async () => {
+  const compiled = compileTriggerCode();
+  assert.deepEqual(compiled.errors, []);
+  const page = triggerWithBlocksPage({ defs: defsFromWorkspace(compiled.workspace) });
+  const r = await executeAction(page, { kind: "blocks", name: "T", deviceType: "Trigger", program: TRIGGER_CODE, x: 400, y: 300 });
+  assert.equal(r.ok, true, r.detail);
+  assert.deepEqual([r.built, r.expected, r.blocksBefore, r.blocksAfter, r.workspace], [compiled.pieces, compiled.pieces, 0, compiled.pieces, "created-card:When triggered..."]);
+  assert.deepEqual(page.ws.getTopBlocks().map(dump), compiled.workspace.blocks.blocks.map(expected));
+  assert.deepEqual(page.state.keys, ["Escape", "Escape"], "the editor, then the panel");
+  assert.deepEqual([page.state.editor, page.state.panel], [false, false]);
+
+  // Between the pause after the Blocks click (800) and the one after the card click (600):
+  // one short pause between two looks at the list, where a fixed 500 ms stood.
+  const waits = page.state.waits;
+  assert.deepEqual(waits.slice(waits.indexOf(800) + 1, waits.indexOf(600)), [100]);
+  // The pauses around what Gimkit has to keep are all still there.
+  assert.deepEqual(waits.slice(waits.indexOf(600)), [600, 400, 500, 250], "after the card click, after the build, after closing the editor, after closing the panel");
+});
+
+test("blocks on a Trigger that has a block code: that one is opened and replaced, none is created", async () => {
+  const compiled = compileTriggerCode();
+  const page = triggerWithBlocksPage({ defs: defsFromWorkspace(compiled.workspace), existing: true });
+  const first = await executeAction(page, { kind: "blocks", name: "T", deviceType: "Trigger", program: TRIGGER_CODE, x: 400, y: 300 });
+  assert.deepEqual([first.ok, first.workspace], [true, "existing-card:When triggered..."]);
+  const again = await executeAction(page, { kind: "blocks", name: "T", deviceType: "Trigger", program: TRIGGER_CODE, x: 400, y: 300 });
+  assert.deepEqual([again.ok, again.blocksBefore, again.blocksAfter], [true, compiled.pieces, compiled.pieces], "rebuilt, not doubled");
+  assert.deepEqual(page.state.cards, ["existing", "existing"]);
 });
 
 // ------------------------------------------------------------------ scripted device panel

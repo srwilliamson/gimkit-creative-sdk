@@ -10,6 +10,7 @@
  * information for a data fix.
  */
 import { cfgLog } from "./configure-log.mjs";
+import { waitUntil } from "./editor-actions.mjs";
 import { BLOCKLY_SHIM } from "./blockly-shim.mjs";
 import { pickDropdownOption } from "./device-editor.mjs";
 
@@ -65,6 +66,51 @@ export async function openBlocksTab(page) {
   }
   await page.waitForTimeout(800);
   return hit;
+}
+
+/**
+ * What the Blocks tab's list looks like right now: every short text on the right of the
+ * window together with the place it is at — or null while neither heading of the list
+ * ("Edit an existing block", "Create a new block") is shown.
+ */
+async function blocksListSnapshot(page) {
+  return page.evaluate(() => {
+    const out = [];
+    let listed = false;
+    for (const el of document.querySelectorAll("h1, h2, h3, h4, h5, div, span, p, button, [role='button']")) {
+      if (el.children.length > 2) continue;
+      const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!t || t.length > 90) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8 || r.left < innerWidth * 0.4) continue;
+      if (/^(edit an existing block|create a new block)$/i.test(t)) listed = true;
+      if (out.length < 300) out.push(t + "@" + Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "," + Math.round(r.height));
+    }
+    return listed ? out.join("|") : null;
+  });
+}
+
+/**
+ * After the click on "Blocks": wait until the list of block codes is there and has stopped
+ * changing — the same texts at the same places on two looks in a row — for at most `timeout`
+ * ms. Resolves to whether that was seen.
+ *
+ * It stands where a fixed pause was. Whether an existing block code is opened or a new one is
+ * created is decided from this list, so it is not read while it is still being drawn; and when
+ * the list never shows (or never settles) the whole pause passes, as before.
+ */
+export async function waitForBlocksList(page, timeout = 500) {
+  let last = null;
+  return waitUntil(
+    page,
+    async () => {
+      const now = await blocksListSnapshot(page).catch(() => null);
+      const steady = now !== null && now === last;
+      last = now;
+      return steady;
+    },
+    { timeout, every: 100 },
+  );
 }
 
 /** Number of blocks in the current Blockly workspace (0 when there is none). */
