@@ -9,7 +9,7 @@
  */
 import { dismissDevicePanel, waitUntil } from "./editor-actions.mjs";
 import { cfgLog } from "./configure-log.mjs";
-import { openDeviceForItem, openDeviceAt, clickAllOptionsTab, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
+import { openDeviceForItem, openDeviceAt, showAllOptionsTab, pickDropdownOption, SIDEBAR_MIN_LEFT } from "./device-editor.mjs";
 
 const TRUE_WORDS = ["Yes", "True", "On", "Enabled", "Show", "Visible"];
 const FALSE_WORDS = ["No", "False", "Off", "Disabled", "Hide", "Hidden"];
@@ -284,7 +284,7 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
-    await clickAllOptionsTab(page);
+    await showAllOptionsTab(page);
     await page.waitForTimeout(300);
     const field = await locateOptionField(page, pattern);
     if (!field.ok) {
@@ -309,7 +309,7 @@ export async function setDeviceOption(page, item, { label, labelPattern, value }
     let read = null;
     let kind = field.kind;
     if (await openDeviceAt(page, at.x, at.y, { anyDevice: true })) {
-      await clickAllOptionsTab(page);
+      await showAllOptionsTab(page);
       await page.waitForTimeout(250);
       const again = await locateOptionField(page, pattern);
       if (again.ok) {

@@ -548,6 +548,41 @@ async function clickAllOptionsTab(page) {
   return !!hit;
 }
 
+/**
+ * Is the "All Options" tab marked as the selected one? Runs inside the page.
+ *
+ * Yes only when an element whose whole text is "All Options" says so itself, the way tab
+ * rows do: aria-selected="true", or a class that ends in "active", "selected" or "checked"
+ * (ant-tabs-tab-active, …). Anything else — no such tab, a tab that is not selected, or a tab
+ * row that marks its tabs some other way — is a no.
+ */
+export function allOptionsTabIsSelected() {
+  for (const el of document.querySelectorAll("[role='tab'], button, [role='button'], a, div, span, li, label")) {
+    if (!/^all options$/i.test((el.textContent || "").replace(/\s+/g, " ").trim())) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) continue; // a hidden copy
+    if (el.getAttribute("aria-selected") === "true") return true;
+    if (/(^|[\s_-])(active|selected|checked)(\s|$)/i.test(typeof el.className === "string" ? el.className : "")) return true;
+  }
+  return false;
+}
+
+/**
+ * Make sure the "All Options" tab is the one showing. Resolves to whether it is (or was clicked).
+ *
+ * openDeviceAt clicks that tab whenever it opens a device, and every step that works in the
+ * panel then clicked it a second time — 400 ms each — although it was selected already. The
+ * second click is kept as what it is good for, a safety net: it happens only when the page
+ * does not say that the tab is selected.
+ */
+export async function showAllOptionsTab(page) {
+  const selected = await page.evaluate(allOptionsTabIsSelected).catch(() => false);
+  if (selected === true) return true;
+  // (configure.log shows how often this happens: on every open means the page does not mark its selected tab.)
+  cfgLog("  All Options is not marked as selected — clicking it again");
+  return clickAllOptionsTab(page);
+}
+
 async function panelIsTarget(page, targetName, deviceType) {
   if (!targetName || deviceType === "text") return true;
   // Triggers/buttons have no "Property Name" field — accept any device panel open.
@@ -1140,7 +1175,7 @@ async function focusChannelInput(page, kind) {
 }
 
 async function fillChannelField(page, channel, kind) {
-  await clickAllOptionsTab(page);
+  await showAllOptionsTab(page);
   await page.waitForTimeout(250);
 
   const focus = await focusChannelInput(page, kind);
@@ -1189,7 +1224,7 @@ async function reopenAndReadChannel(page, item, kind) {
   // The caller has just closed the panel, and openDeviceAt checks that once more.
   const at = item.configureAt || item.placeAt || { x: 400, y: 400 };
   if (!(await openDeviceAt(page, at.x, at.y, { anyDevice: true }))) return null;
-  await clickAllOptionsTab(page);
+  await showAllOptionsTab(page);
   await page.waitForTimeout(200);
   // Find and tag the channel box (this only looks; it does not click). When it cannot be
   // found again there is nothing to read, which is "could not check", not "empty".
@@ -1361,7 +1396,7 @@ export async function configureTextLabel(page, item, label) {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const opened = await openDeviceForItem(page, item);
     if (!opened.ok) return { ok: false, reason: `open-failed:${opened.method}` };
-    await clickAllOptionsTab(page);
+    await showAllOptionsTab(page);
     await page.waitForTimeout(300);
     if (!(await tagGenericPanel(page))) {
       await dismissDevicePanel(page);

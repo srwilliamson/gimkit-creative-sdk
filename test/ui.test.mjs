@@ -35,6 +35,8 @@ import {
   channelFailure,
   textFailure,
   clickAllOptionsTab,
+  showAllOptionsTab,
+  allOptionsTabIsSelected,
   readPropertyPanel,
   openDeviceForConfigure,
   otherPropertiesAnswer,
@@ -809,6 +811,57 @@ test("an All Options tab is clicked, then the panel gets its 400 ms to settle", 
 
   const stuck = tabPage({ tabs: 1, clickThrows: true });
   assert.equal(await clickAllOptionsTab(stuck), false, "a click that failed is not reported as a click");
+});
+
+/** Elements as the "is All Options selected" page script sees them: text, size, aria-selected, class. */
+function tabRow(tabs) {
+  const nodes = tabs.map((t) => ({
+    textContent: t.text,
+    className: t.cls ?? "",
+    getAttribute: (name) => (name === "aria-selected" ? t.aria ?? null : null),
+    getBoundingClientRect: () => ({ width: t.hidden ? 0 : 90, height: t.hidden ? 0 : 32 }),
+  }));
+  return { document: { querySelectorAll: () => nodes } };
+}
+const tabSelected = (tabs) => runAsPageScript(allOptionsTabIsSelected, undefined, tabRow(tabs));
+
+test("the All Options tab counts as selected only when the page marks it so itself", async () => {
+  // An ant tab row: the tab's wrapper carries -active, the tab itself aria-selected.
+  assert.equal(await tabSelected([{ text: "Featured", cls: "ant-tabs-tab" }, { text: "All Options", cls: "ant-tabs-tab ant-tabs-tab-active" }]), true);
+  assert.equal(await tabSelected([{ text: "Featured", aria: "false" }, { text: " All   Options ", aria: "true" }]), true);
+  for (const cls of ["selected", "tab is-selected", "ant-segmented-item-selected", "ant-radio-button-wrapper-checked", "tab_active"]) {
+    assert.equal(await tabSelected([{ text: "All Options", cls }]), true, cls);
+  }
+  // Another tab is the selected one, or nothing says which is.
+  assert.equal(await tabSelected([{ text: "Featured", cls: "ant-tabs-tab ant-tabs-tab-active", aria: "true" }, { text: "All Options", cls: "ant-tabs-tab", aria: "false" }]), false);
+  assert.equal(await tabSelected([{ text: "All Options", cls: "sc-bdVaJa kXyzQ" }]), false, "a tab row that marks its tabs some other way: not known, so no");
+  for (const cls of ["ant-tabs-tab-inactive", "unselected", "deactivated", "radioactive-theme"]) {
+    assert.equal(await tabSelected([{ text: "All Options", cls }]), false, cls);
+  }
+  assert.equal(await tabSelected([{ text: "All Options", cls: "ant-tabs-tab-active", hidden: true }]), false, "a hidden copy does not count");
+  assert.equal(await tabSelected([{ text: "FeaturedConfigurationAvailabilityAll Options", cls: "ant-tabs-nav active" }]), false, "the whole row is not the tab");
+  assert.equal(await tabSelected([]), false, "a Property panel has no such tab");
+});
+
+test("All Options is not clicked again while the page says it is selected; otherwise it is, as before", async () => {
+  const selected = tabPage({ reactClickHits: true });
+  selected.evaluate = async (fn, arg) => (String(fn).includes("aria-selected") ? true : assert.fail(`no click expected, got ${arg && Object.keys(arg)}`));
+  assert.equal(await showAllOptionsTab(selected), true);
+  assert.deepEqual(selected.calls.waits, [], "no click, so no 400 ms for one to settle");
+
+  // Not selected, a page that cannot tell, a page whose answer fails: the tab is clicked and given its 400 ms.
+  for (const answer of [false, undefined, new Error("the page is busy")]) {
+    const page = tabPage({ reactClickHits: true });
+    const click = page.evaluate;
+    let clicks = 0;
+    page.evaluate = async (fn, arg) => {
+      if (!String(fn).includes("aria-selected")) return (clicks += 1), click(fn, arg);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    assert.equal(await showAllOptionsTab(page), true, String(answer));
+    assert.deepEqual([clicks, page.calls.waits], [1, [400]], String(answer));
+  }
 });
 
 test("no Blocks tab: answered at once; a Blocks card is clicked with the mouse", async () => {
@@ -1596,11 +1649,12 @@ group("ui: set, skip and re-check on a scripted device panel");
  *   persist   (shown, savedBefore) → what Gimkit stores when the panel closes
  *   openPlan  per attempt to open the device: true = it opens, false = it does not (then all open)
  *   labels    when set, the option label is "not found" and these are the labels seen
+ *   marksTab  false: the page does not say which tab is selected (the driver then cannot know)
  */
-function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null } = {}) {
+function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", label = "Trigger Delay", persist = (shown) => shown, openPlan = [], labels = null, marksTab = true } = {}) {
   const FIELD = { x: 1200, y: 300 };
   const HEADER = { x: 1150, y: 280 };
-  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [], looks: 0 };
+  const s = { open: false, saved, shown: saved, editing: false, opens: 0, attempts: 0, allow: true, typed: [], keys: [], looks: 0, tabClicks: 0, onAllOptions: false, waits: [] };
   const plan = [...openPlan];
   const close = () => {
     if (!s.open) return;
@@ -1612,7 +1666,9 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
   return {
     state: s,
     url: () => "https://www.gimkit.com/host?id=fake",
-    async waitForTimeout() {},
+    async waitForTimeout(ms) {
+      s.waits.push(ms);
+    },
     getByRole: () => ({ first() { return this; }, count: async () => 0, click: async () => assert.fail("no role tab here") }),
     mouse: {
       async click(x, y) {
@@ -1624,6 +1680,7 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
           s.open = true;
           s.opens += 1;
           s.shown = s.saved;
+          s.onAllOptions = false; // a panel opens on its first tab
         }
       },
     },
@@ -1641,7 +1698,15 @@ function devicePanelPage({ at = { x: 400, y: 300 }, saved = "", kind = "input", 
     },
     async evaluate(fn, arg) {
       const src = String(fn);
-      if (arg && typeof arg === "object" && "matcherSource" in arg) return s.open; // the "All Options" tab
+      if (arg && typeof arg === "object" && "matcherSource" in arg) {
+        // A click on the "All Options" tab.
+        if (s.open) {
+          s.tabClicks += 1;
+          s.onAllOptions = true;
+        }
+        return s.open;
+      }
+      if (src.includes("aria-selected")) return marksTab && s.open && s.onAllOptions; // "is the All Options tab marked as selected?"
       if (arg && typeof arg === "object" && "pattern" in arg) {
         if (!s.open) return { ok: false, reason: "no-sidebar" };
         return labels ? { ok: false, reason: "label-not-found", labels } : { ...field(), kind, current: s.shown, label };
@@ -1749,6 +1814,25 @@ test("channel: typed, committed by a click on its label, and re-read from a reop
   assert.deepEqual(r, { ok: true, channel: "go", read: "go" });
   assert.equal(page.state.opens, 2);
   assert.ok(!page.state.keys.includes("Tab") && !page.state.keys.includes("Enter"), "Tab / Enter would commit a suggested channel");
+});
+
+test("All Options is clicked once per open (it was twice) — and still twice when the page does not mark the selected tab", async () => {
+  const channel = devicePanelPage({ saved: "", kind: "autocomplete" });
+  assert.equal((await configureTriggerChannel(channel, device("trigger"), "go")).ok, true);
+  assert.deepEqual([channel.state.opens, channel.state.tabClicks], [2, 2], "one open to write, one to check: one click each");
+
+  const option = devicePanelPage({ saved: "0" });
+  assert.equal((await setDeviceOption(option, device("trigger"), { label: "Trigger Delay", value: 2 })).ok, true);
+  assert.deepEqual([option.state.opens, option.state.tabClicks], [2, 2]);
+
+  const text = devicePanelPage({ saved: "Text here..." });
+  assert.equal((await configureTextLabel(text, device("text", "Hello"), "Hello")).ok, true);
+  assert.deepEqual([text.state.opens, text.state.tabClicks], [2, 2], "(the check of a Text never clicked it twice)");
+
+  // A page that does not say which tab is selected: the second click stays, as the safety net it is.
+  const unmarked = devicePanelPage({ saved: "", kind: "autocomplete", marksTab: false });
+  assert.equal((await configureTriggerChannel(unmarked, device("trigger"), "go")).ok, true);
+  assert.deepEqual([unmarked.state.opens, unmarked.state.tabClicks], [2, 4]);
 });
 
 test("channel: the same channel is left alone; one that differs only in capitals is retyped", async () => {
@@ -1893,6 +1977,7 @@ function selectPanelPage({ saved = "Yes", options = ["Yes", "No"], moving = 0 } 
         return s.listLooks <= moving ? `1100,${300 + s.listLooks},200,32` : "1100,340,200,32";
       }
       if (typeof arg === "string") return null; // the old fallback: a click by coordinates
+      if (src.includes("aria-selected")) return s.open; // openDeviceAt has clicked "All Options"
       if (src.includes("pieces placed") && src.includes("deviceDetailOpen")) return { modal: false, deviceDetailOpen: s.open };
       if (src.includes("window.innerWidth")) return { width: 1500, height: 900 };
       if (src.includes("edit wire")) return s.open;
