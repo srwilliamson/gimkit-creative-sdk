@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Gimkit Creative SDK — Build from a script",
+  "short_name": "GKC Build",
+  "version": "0.0.0",
+  "description": "Adds a button beside the Gimkit Creative editor's + button: paste a .gkc script or a JSON map, check it, and build the map.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.gimkit.com/*"],
+      "js": ["gkc-builder.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ]
+}

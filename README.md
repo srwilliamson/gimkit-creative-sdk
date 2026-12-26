@@ -864,9 +864,16 @@ The SDK can also run **inside the editor page**, with no terminal and no second 
 npm run build:extension
 ```
 
-writes `extension/dist/gkc-builder.js`: the parser, the check, the direct driver and a small
-menu as one plain script (about 1 MB; the bundler, esbuild, is fetched by `npx`). A browser
-extension loads it as a content script in the page's own world:
+writes two things (the bundler, esbuild, is fetched by `npx`):
+
+- `extension/dist/unpacked/` — **a whole extension, ready to load**: in Chrome open
+  `chrome://extensions`, turn on *Developer mode*, *Load unpacked*, pick that folder.
+  `node scripts/build-extension.mjs --unpacked <folder>` writes the same extension to a folder
+  of your choice.
+- `extension/dist/gkc-builder.js` — the script alone: the parser, the check, the direct driver
+  and a small menu as one plain file (about 1 MB). An extension of your own loads it as a
+  content script in the page's own world;
+  `node scripts/build-extension.mjs --out <folder>` copies it into that extension's folder:
 
 ```json
 "content_scripts": [
@@ -874,11 +881,11 @@ extension loads it as a content script in the page's own world:
 ]
 ```
 
-`node scripts/build-extension.mjs --out <folder>` also copies the file into that folder (an
-unpacked extension). After that:
+After that:
 
-1. Open one of your maps in the Creative editor. A **🧱 Build** button appears bottom-left
-   (drag it anywhere; the place is remembered). It is only there on a map you can edit.
+1. Open one of your maps in the Creative editor. Beside Gimkit's own **+** button (top right)
+   there is a second button that looks the same, with a `>_` on it. It is only there on a map
+   you can edit.
 2. Click it and paste a `.gkc` script — or a JSON map — into the box.
 3. **Check** says what the script would do and lists mistakes with their line. **Build**
    (or Ctrl+Enter) checks, builds, and saves the map; the log shows each step, as `gkc run` does.
@@ -888,6 +895,12 @@ What to know:
 - It is the same check and the same driver as `gkc run`, so running a script again changes
   nothing, and everything in [Limits](#limits) holds here too.
 - A game must not be running; the status line of the menu says when one is.
+- The button is a copy of the page's own **+** button, made from that element when the page
+  is open: the same classes, so the same colours, size, hover and press, also after Gimkit
+  restyles its buttons. Its icon is the terminal icon of the icon font the page already uses.
+  It stands one gap to the left of the **+**, follows it when the window changes, and goes away
+  with it while Gimkit's Add panel is open. On a page where no such button is found, a plain
+  **🧱 Build** button appears bottom-left instead; that one can be dragged.
 - What is typed in the box stays in the box: the editor's hotkeys do not see it.
 - The box and the open/closed state are kept in the browser (`localStorage`) across reloads.
 - Not in the menu: the click driver, the simulator, test games, `screenshot`.
@@ -895,9 +908,11 @@ What to know:
   `await __gkcBuilder.check(text)`, `await __gkcBuilder.build(text)`, `await __gkcBuilder.status()`.
 
 `npm run test:extension` tries the menu in a real (headless) browser against the stand-in
-editor: paste, Check, Build, Build again, mistakes, a JSON map, typing. It was also tried on the
-real editor: Check and Build of `examples/demo.gkc`, a new Trigger with block code and a
-Property built in half a second, and typing in the box left the editor alone.
+editor: paste, Check, Build, Build again, mistakes, a JSON map, typing, and the button beside a
+`+` built like Gimkit's. It was also tried on the real editor: Check and Build of
+`examples/demo.gkc`, a new Trigger with block code and a Property built in half a second,
+typing in the box left the editor alone, and the button measured the same height and position
+as the page's `+`, eight pixels to its left.
 
 ## Environment variables
 

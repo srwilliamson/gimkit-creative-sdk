@@ -2,9 +2,13 @@
 /**
  * Build the SDK as one plain script for a browser extension:
  *
- *   node scripts/build-extension.mjs                 → extension/dist/gkc-builder.js
- *   node scripts/build-extension.mjs --out <folder>  → also copied into that folder (an unpacked extension)
- *   node scripts/build-extension.mjs --test          → extension/dist/gkc-builder.test.js (stand-in editor inside)
+ *   node scripts/build-extension.mjs                      → extension/dist/gkc-builder.js, and a whole extension
+ *                                                           ready to load in extension/dist/unpacked/
+ *   node scripts/build-extension.mjs --unpacked <folder>  → that whole extension written to <folder> as well
+ *                                                           (manifest.json, gkc-builder.js, icons, README.md)
+ *   node scripts/build-extension.mjs --out <folder>       → only gkc-builder.js copied into <folder>
+ *                                                           (an extension of your own that lists it in its manifest)
+ *   node scripts/build-extension.mjs --test               → extension/dist/gkc-builder.test.js (stand-in editor inside)
  *
  * The extension loads the file as a content script in the page's MAIN world:
  *   "content_scripts": [{ "matches": ["*://*.gimkit.com/*"], "js": ["gkc-builder.js"], "run_at": "document_idle", "world": "MAIN" }]
@@ -28,9 +32,13 @@ const flag = (name) => {
 };
 const test = args.includes("--test");
 const outDir = flag("--out");
-if (args.includes("--out") && !outDir) {
-  console.error("--out needs a folder, for example: --out C:/path/to/my-extension");
-  process.exit(2);
+const unpackedDir = flag("--unpacked");
+for (const name of ["--out", "--unpacked"]) {
+  const value = flag(name);
+  if (args.includes(name) && (!value || value.startsWith("--"))) {
+    console.error(`${name} needs a folder, for example: ${name} C:/path/to/my-extension`);
+    process.exit(2);
+  }
 }
 
 // 1. The in-page helper as real code. From Node it is sent to the page as text; a script that
@@ -76,6 +84,30 @@ const banner = `// gimkit-creative-sdk ${pkg.version} — the SDK and its build 
 fs.writeFileSync(outFile, banner + fs.readFileSync(outFile, "utf8"));
 const kb = Math.round(fs.statSync(outFile).size / 1024);
 console.log(`${rel(outFile)}  (${kb} KB)`);
+
+/** A whole extension, ready for "Load unpacked": the script, a manifest with this package's version, icons, a README. */
+function writeUnpacked(dir) {
+  fs.mkdirSync(path.join(dir, "icons"), { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
+  manifest.version = pkg.version;
+  fs.writeFileSync(path.join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  fs.copyFileSync(outFile, path.join(dir, "gkc-builder.js"));
+  for (const icon of Object.values(manifest.icons || {})) fs.copyFileSync(path.join(EXT, icon), path.join(dir, icon));
+  fs.copyFileSync(path.join(EXT, "UNPACKED-README.md"), path.join(dir, "README.md"));
+}
+if (!test) {
+  const own = path.join(EXT, "dist", "unpacked");
+  writeUnpacked(own);
+  console.log(`${rel(own)}/  (load this folder as an unpacked extension)`);
+  if (unpackedDir) {
+    if (fs.existsSync(unpackedDir) && !fs.statSync(unpackedDir).isDirectory()) {
+      console.error(`--unpacked: "${unpackedDir}" is a file, not a folder`);
+      process.exit(2);
+    }
+    writeUnpacked(unpackedDir);
+    console.log(`extension written to ${path.resolve(unpackedDir)}`);
+  }
+}
 
 if (outDir && !test) {
   if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {

@@ -6,7 +6,9 @@
  *
  * 1. the TEST build (stand-in editor inside) on a page that forbids eval, as a strict site
  *    would: open the menu, paste the demo script, Check, Build, Build again, mistakes;
- * 2. the real build on an empty page: no editor there, so no button and no errors.
+ * 2. the real build on an empty page: no editor there, so no button and no errors;
+ * 3. a page with a button built like the editor's own "+" (markup and rules as read from the
+ *    real page): the menu's button is a copy of it, one gap to its left, and follows it.
  */
 import fs from "fs";
 import path from "path";
@@ -164,6 +166,102 @@ try {
   ok(/not ready \(no-editor\)/.test(res), "a build is refused with the reason", res);
   ok(errors2.length === 0, "no error in the page", errors2.slice(0, 3).join(" | "));
   await ctx2.close();
+  // ------------------------------------------------------------ 3. beside the editor's own "+" button
+  console.log('Beside a button built like the editor\'s own "+":');
+  // The markup of Gimkit's Add button and the rules that style it, as read from the real page
+  // (the wrapper's class is a generated one there; any name does here).
+  const BAR = (extraCss = "") => `<!doctype html><html><head><title>t</title><style>
+    body{margin:0;font:16px/1.5 sans-serif;background:#9bbf5f}
+    .flex{display:flex} .wrapX{align-items:flex-end}
+    .wrapX .btn-pushable{position:relative;border:none;background:none;padding:0;transition:filter 250ms}
+    .wrapX .btn-shadow{position:absolute;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.25);transform:translateY(2px)}
+    .wrapX .btn-edge{position:absolute;top:0;left:0;width:100%;height:100%}
+    .wrapX .btn-front{display:block;position:relative;color:#fff;transform:translateY(-4px);user-select:none}
+    .wrapX .btn-pushable:hover .btn-front{transform:translateY(-6px)}
+    .fas{font-style:normal;font-weight:900;display:inline-block}
+    .fa-plus::before{content:"+"}
+    ${extraCss}
+  </style></head><body><canvas style="position:fixed;inset:0;width:100vw;height:100vh"></canvas>
+  <div id="bar" style="position:fixed;top:20px;right:20px;height:49px;display:flex"><div class="wrapX flex"><button type="button" class="btn-pushable" aria-label="Add (E)" style="cursor: pointer; width: auto;"><span class="btn-shadow" style="border-radius: 8px;"></span><span class="btn-edge" style="background: rgb(52, 31, 93); border-radius: 8px;"></span><span class="btn-front" style="background: rgb(74, 44, 131); font-size: 14px; border-radius: 8px; padding: 12px 18px; font-weight: normal;"><i class="fas fa-plus"></i></span></button></div></div>
+  </body></html>`;
+  const withBar = async (extraCss) => {
+    const c = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const p = await c.newPage();
+    const errs = [];
+    p.on("pageerror", (e) => errs.push(String(e.message)));
+    await p.route("http://gkc.test/**", (route) => route.fulfill({ status: 200, contentType: "text/html", headers: { "content-security-policy": "script-src 'none'" }, body: BAR(extraCss) }));
+    await p.goto("http://gkc.test/editor");
+    await p.evaluate(() => {
+      window.__clicks = { add: 0, page: 0 };
+      document.querySelector("#bar button").addEventListener("click", () => (window.__clicks.add += 1));
+      document.addEventListener("click", () => (window.__clicks.page += 1));
+    });
+    await p.evaluate(testSrc);
+    await p.locator("#gkcBuilderDockButton").waitFor({ state: "visible", timeout: 5000 });
+    return { c, p, errs };
+  };
+  const measure = (p) =>
+    p.evaluate(() => {
+      const box = (el) => {
+        const b = el.getBoundingClientRect();
+        return { left: b.left, top: b.top, right: b.right, width: b.width, height: b.height };
+      };
+      const add = document.querySelector("#bar button");
+      const mine = document.querySelector("#gkcBuilderDockButton");
+      const look = (el) => {
+        const front = getComputedStyle(el.querySelector(".btn-front"));
+        const edge = getComputedStyle(el.querySelector(".btn-edge"));
+        return [front.backgroundColor, front.padding, front.borderRadius, front.fontSize, front.lineHeight, front.color, front.transform, edge.backgroundColor, getComputedStyle(el.querySelector(".btn-shadow")).backgroundColor].join(" | ");
+      };
+      const i = mine.querySelector("i");
+      return { add: box(add), mine: box(mine), sameLook: look(add) === look(mine), look: look(mine), wrap: mine.parentElement.className, icon: i.className, iconText: i.textContent, label: mine.getAttribute("aria-label"), floating: getComputedStyle(document.querySelector("#gkcBuilderButton")).display, mode: globalThis.__gkcBuilder.menu.mode };
+    });
+  const near = (a, b) => Math.abs(a - b) <= 0.6;
+
+  {
+    const { c, p, errs } = await withBar('.fa-terminal::before{content:">"}');
+    let m = await measure(p);
+    ok(m.mode === "docked" && m.floating === "none", "the button is the copy beside the +, not the floating one", JSON.stringify({ mode: m.mode, floating: m.floating }));
+    ok(near(m.mine.top, m.add.top) && near(m.mine.height, m.add.height), "level with the + and as tall", JSON.stringify([m.mine, m.add]));
+    ok(near(m.add.left - m.mine.right, 8), "one gap (8 px) to its left", String(m.add.left - m.mine.right));
+    ok(m.sameLook && m.wrap === "wrapX flex", "same colours, padding, corners, text size and resting lift as the +", m.look);
+    ok(/\bfa-terminal\b/.test(m.icon) && !/fa-plus/.test(m.icon) && m.label === "Build from a script", "its icon is the terminal one of the page's icon font, its label says what it does", JSON.stringify([m.icon, m.label]));
+    await p.locator("#gkcBuilderDockButton").hover();
+    await p.waitForTimeout(350);
+    ok((await p.evaluate(() => getComputedStyle(document.querySelector("#gkcBuilderDockButton .btn-front")).transform)) === "matrix(1, 0, 0, 1, 0, -6)", "it lifts under the mouse as the page's buttons do");
+    await p.locator("#gkcBuilderDockButton").click();
+    const panel = await p.locator("#gkcBuilderPanel").boundingBox();
+    const clicks = await p.evaluate(() => window.__clicks);
+    ok(!!panel && panel.y >= m.mine.top + m.mine.height && panel.x + panel.width <= 1280 && panel.y + panel.height <= 800, "a click opens the panel below it, inside the window", JSON.stringify(panel));
+    ok(clicks.add === 0 && clicks.page === 0, "the click is the menu's alone: the page and its + did not get it", JSON.stringify(clicks));
+    // the + goes away (the editor's own Add panel is open): with our panel open the button stays…
+    await p.evaluate(() => (document.querySelector("#bar").style.display = "none"));
+    await p.waitForTimeout(700);
+    ok(await p.locator("#gkcBuilderDockButton").isVisible(), "while our panel is open the button stays when the + goes away");
+    // …and with our panel closed it goes with the +, and comes back with it, wherever the + is then
+    await p.locator("#gkcBuilderDockButton").click();
+    await p.waitForTimeout(700);
+    ok(!(await p.locator("#gkcBuilderDockButton").isVisible()) && !(await p.locator("#gkcBuilderButton").isVisible()), "with our panel closed it goes away with the +");
+    await p.evaluate(() => {
+      const bar = document.querySelector("#bar");
+      bar.style.display = "flex";
+      bar.style.right = "140px";
+      bar.style.top = "60px";
+    });
+    await p.waitForTimeout(700);
+    m = await measure(p);
+    ok((await p.locator("#gkcBuilderDockButton").isVisible()) && near(m.mine.top, m.add.top) && near(m.add.left - m.mine.right, 8), "it comes back with the + and follows it to a new place", JSON.stringify([m.mine, m.add]));
+    ok(errs.length === 0, "no error in the page", errs.slice(0, 3).join(" | "));
+    await c.close();
+  }
+  {
+    // a page whose icon font has no terminal icon: the same idea in letters
+    const { c, p, errs } = await withBar("");
+    const m = await measure(p);
+    ok(m.iconText === ">_" && m.icon === "" && near(m.mine.top, m.add.top) && near(m.mine.height, m.add.height), "without that icon in the page's font the button shows >_ and keeps its size", JSON.stringify([m.icon, m.iconText, m.mine.height, m.add.height]));
+    ok(errs.length === 0, "no error in the page", errs.slice(0, 3).join(" | "));
+    await c.close();
+  }
 } finally {
   await browser.close();
 }

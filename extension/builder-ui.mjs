@@ -3,6 +3,11 @@
  * `.gkc` script (or a JSON map) is pasted, checked and built — in the page, with the SDK's own
  * parser, check and direct driver.
  *
+ * The button sits beside the editor's own "+" (Add) button and is a copy of it, made from the
+ * page's own element at run time — the same classes, so the same look, hover and press as
+ * Gimkit gives its buttons, also after Gimkit restyles them — with another icon. Where that
+ * button cannot be found, a plain button that can be dragged takes its place.
+ *
  * Plain DOM with inline styles (no framework, no shadow root: the page's own "is the user
  * typing?" test must see a real <textarea>). Everything written into the panel goes through
  * textContent, never innerHTML.
@@ -70,6 +75,83 @@ export function isEditorPage(s) {
 }
 
 /**
+ * The editor's own "Add" button: a `button.btn-pushable` whose icon is a plus (seen on the real
+ * page: <button class="btn-pushable" aria-label="Add (E)"> with three spans — shadow, edge,
+ * front — and <i class="fas fa-plus"> inside the front one). Of several, the one furthest right
+ * and highest; a hidden one does not count.
+ */
+export function findAddButton(doc = document, except = null) {
+  let best = null;
+  for (const icon of doc.querySelectorAll("button.btn-pushable i.fa-plus")) {
+    const b = icon.closest("button");
+    if (!b || (except && except.contains(b))) continue;
+    const r = b.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) continue;
+    if (!best || r.right > best.r.right + 1 || (Math.abs(r.right - best.r.right) <= 1 && r.top < best.r.top)) best = { b, r };
+  }
+  return best ? best.b : null;
+}
+
+/** Does the page's icon font have this icon? (An icon it lacks has no ::before content.) */
+function hasIcon(cls) {
+  const probe = el("i", "position:fixed;left:-99px;top:-99px;visibility:hidden;");
+  probe.className = cls;
+  (document.body || document.documentElement).append(probe);
+  const content = getComputedStyle(probe, "::before").content;
+  probe.remove();
+  return !!content && content !== "none" && content !== "normal" && content !== '""';
+}
+
+/**
+ * A copy of the editor's "Add" button with another icon: its wrapper (the page's button rules
+ * hang on the wrapper's class) and the button with everything in it. Nothing of the page's is
+ * changed, and the copy does nothing by itself — the page's click handling does not know it.
+ */
+export function copyOfAddButton(add, { label = "Build from a script", icon = "fa-terminal" } = {}) {
+  const wrap = add.parentElement ? add.parentElement.cloneNode(false) : el("div");
+  wrap.removeAttribute("id");
+  // What a button inherits from where it stands (font, line height, colour) decides its size:
+  // the copy stands elsewhere, so it is given what the original has.
+  if (add.parentElement) {
+    const from = getComputedStyle(add.parentElement);
+    for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing", "wordSpacing", "textTransform", "textAlign", "color"]) wrap.style[k] = from[k];
+    // A line height is handed down as a factor (1.5), but read back in pixels: turn it into the factor
+    // again, or the 14px label inside would get the line height of the 16px text around it.
+    const px = parseFloat(from.lineHeight);
+    const size = parseFloat(from.fontSize);
+    wrap.style.lineHeight = Number.isFinite(px) && size > 0 ? String(Math.round((px / size) * 1000) / 1000) : "normal";
+  }
+  const b = add.cloneNode(true);
+  b.removeAttribute("id");
+  b.setAttribute("aria-label", label);
+  b.title = label;
+  b.type = "button";
+  const i = b.querySelector("i.fa-plus");
+  if (i) {
+    if (hasIcon(i.className.replace(/\bfa-plus\b/, icon))) i.className = i.className.replace(/\bfa-plus\b/, icon);
+    else {
+      // No such icon in the page's font: the same idea in letters.
+      i.className = "";
+      i.textContent = ">_";
+      i.style.cssText = "font:700 13px/1 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;font-style:normal;letter-spacing:-1px;";
+      // Letters make a line of another height than an icon does: hold the face of the button at
+      // the height of the page's own, with the letters in its middle.
+      const theirs = add.querySelector(".btn-front");
+      const ours = b.querySelector(".btn-front");
+      if (theirs && ours) {
+        ours.style.boxSizing = "border-box";
+        ours.style.height = `${theirs.getBoundingClientRect().height}px`;
+        ours.style.display = "flex";
+        ours.style.alignItems = "center";
+        ours.style.justifyContent = "center";
+      }
+    }
+  }
+  wrap.append(b);
+  return wrap;
+}
+
+/**
  * @param {object} opts
  * @param {{ status(): Promise<object>, check(text): Promise<object>, build(text, opts): Promise<object>, busy: boolean }} opts.builder
  * @param {(fn: (line: string) => void) => () => void} opts.onLogLine  subscribe to the SDK's log lines
@@ -89,6 +171,33 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   );
   button.id = "gkcBuilderButton";
   button.title = "Build this map from a script (gimkit-creative-sdk)";
+
+  // Beside the editor's own "+": a copy of that button (see copyOfAddButton), kept in place by a
+  // timer because the page moves and re-makes its buttons without telling anyone.
+  const GAP = 8; // what Gimkit leaves between two of its buttons
+  const dock = el("div", "position:fixed;display:none;");
+  dock.id = "gkcBuilderDock";
+  let docked = null; // { sign, wrap } of the copy now in the dock
+  let mode = "none"; // "docked" | "floating" | "none"
+  let dockSeen = false; // the "+" was found on this page at least once
+  let shownSince = 0;
+  const putInDock = (add) => {
+    const sign = `${add.parentElement ? add.parentElement.className : ""}|${add.className}|${add.getAttribute("style") || ""}|${add.innerHTML}`;
+    if (!docked || docked.sign !== sign) {
+      const wrap = copyOfAddButton(add);
+      wrap.querySelector("button").id = "gkcBuilderDockButton";
+      dock.replaceChildren(wrap);
+      docked = { sign, wrap };
+    }
+    dock.style.display = "block";
+    // The copy's button exactly level with the page's, one gap to its left — measured, not assumed:
+    // where the button sits inside its wrapper is the page's business.
+    const r = add.getBoundingClientRect();
+    const d = dock.getBoundingClientRect();
+    const m = docked.wrap.querySelector("button").getBoundingClientRect();
+    dock.style.left = `${Math.max(4, r.left - GAP - m.width - (m.left - d.left))}px`;
+    dock.style.top = `${r.top - (m.top - d.top)}px`;
+  };
 
   const place = (x, y) => {
     const w = button.offsetWidth || 80;
@@ -174,7 +283,7 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   out.id = "gkcBuilderLog";
 
   panel.append(head, status, input, bar, out);
-  root.append(button, panel);
+  root.append(button, dock, panel);
 
   // ---------------------------------------------------------------- the log
   const LINE_COLOR = { ok: COLORS.ok, bad: COLORS.bad, warn: COLORS.warn, plain: COLORS.text };
@@ -192,8 +301,9 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
 
   // ---------------------------------------------------------------- showing and hiding
   let open = false;
+  const anchor = () => (mode === "docked" ? dock : button);
   const fitPanel = () => {
-    const b = button.getBoundingClientRect();
+    const b = anchor().getBoundingClientRect();
     const w = Math.min(520, window.innerWidth - 24);
     panel.style.left = `${Math.max(12, Math.min(window.innerWidth - w - 12, b.left))}px`;
     // On the side of the button with more room, held by the edge next to the button: the panel
@@ -238,12 +348,52 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
     const here = always || isEditorPage(last);
     if (here !== shown) {
       shown = here;
-      button.style.display = here ? "block" : "none";
-      if (here) home();
+      shownSince = Date.now();
       if (!here && open) setOpen(false);
-      if (here && store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
+      layout();
+      if (here && mode !== "none" && store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
     }
     if (open) paint();
+  }
+
+  /** Put the button where it belongs: beside the editor's "+", or floating when there is none. */
+  function layout() {
+    if (!shown) {
+      dock.style.display = "none";
+      button.style.display = "none";
+      mode = "none";
+      return;
+    }
+    const add = findAddButton(document, root);
+    if (add) {
+      dockSeen = true;
+      const was = mode;
+      mode = "docked";
+      button.style.display = "none";
+      putInDock(add);
+      if (was !== "docked") {
+        if (open) fitPanel();
+        else if (was === "none" && store.get(KEYS.open, "0") === "1") setOpen(true);
+      }
+      return;
+    }
+    if (dockSeen) {
+      // The editor's own button is away (its Add panel is open): ours goes with it — unless our
+      // panel is open, which then stays where it is with its button.
+      mode = "docked";
+      if (!open) dock.style.display = "none";
+      return;
+    }
+    // No "+" on this page (yet). Give the editor a moment to draw its buttons before settling for
+    // a button of our own; a test page has none and gets it at once.
+    if (!always && Date.now() - shownSince < 4000) return;
+    if (mode !== "floating") {
+      mode = "floating";
+      dock.style.display = "none";
+      button.style.display = "block";
+      home();
+      if (store.get(KEYS.open, "0") === "1" && !open) setOpen(true);
+    }
   }
 
   // ---------------------------------------------------------------- check and build
@@ -357,24 +507,40 @@ export function mountBuilderMenu({ builder, onLogLine, example = "", version = "
   button.addEventListener("pointercancel", () => {
     drag = null;
   });
+  dock.addEventListener("click", (e) => {
+    e.preventDefault();
+    setOpen(!open);
+  });
   window.addEventListener("resize", () => {
     if (!shown) return;
-    const b = button.getBoundingClientRect();
-    place(b.left, b.top);
+    if (mode === "floating") {
+      const b = button.getBoundingClientRect();
+      place(b.left, b.top);
+    }
+    layout();
     if (open) fitPanel();
   });
 
   (document.body || document.documentElement).append(root);
   refresh();
   const timer = setInterval(refresh, 2000);
+  // The editor's "+" moves with the window and comes and goes with its panels: follow it.
+  const follow = setInterval(() => {
+    if (shown && !document.hidden) layout();
+  }, 300);
 
   return {
     root,
     open: () => setOpen(true),
     close: () => setOpen(false),
     refresh,
+    /** "docked" beside the editor's own button, "floating", or "none" while hidden. */
+    get mode() {
+      return mode;
+    },
     remove() {
       clearInterval(timer);
+      clearInterval(follow);
       root.remove();
     },
   };
