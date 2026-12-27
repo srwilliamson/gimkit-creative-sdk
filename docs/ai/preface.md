@@ -173,7 +173,9 @@ form is not described in this file. Write the script form.)
 **Size**
 
 25. The map has **100,000 memory**. Rough costs: a Property 10, a Trigger 40, a Button 50, a
-    Text 60, a block code 500, a wire 10, a floor tile 2, a wall tile 3. The Check prints the
+    Text 60, a block code 500, a wire 10, a floor tile 2, a wall tile 3. A device's name
+    costs nothing, so name every device (the `50 memory` the editor shows under a name is
+    the device's own cost). The Check prints the
     total. At most 128 Properties; Part 4 gives the most of each device kind. Above 80,000
     memory, or with more than 102 Properties, the Check adds a remark that the map is
     getting full: that one is a notice, not a mistake.

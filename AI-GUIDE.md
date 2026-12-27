@@ -173,7 +173,9 @@ form is not described in this file. Write the script form.)
 **Size**
 
 25. The map has **100,000 memory**. Rough costs: a Property 10, a Trigger 40, a Button 50, a
-    Text 60, a block code 500, a wire 10, a floor tile 2, a wall tile 3. The Check prints the
+    Text 60, a block code 500, a wire 10, a floor tile 2, a wall tile 3. A device's name
+    costs nothing, so name every device (the `50 memory` the editor shows under a name is
+    the device's own cost). The Check prints the
     total. At most 128 Properties; Part 4 gives the most of each device kind. Above 80,000
     memory, or with more than 102 Properties, the Check adds a remark that the map is
     getting full: that one is a notice, not a mistake.
@@ -505,6 +507,11 @@ Read it line by line:
   and `Score` are two properties; a Button that transmits `GO` does not reach a Trigger that
   receives `go`. The check tells you when two spellings differ only by capitals.
 - A Text made with the `text` command is named after the words it shows.
+- **A name costs no map memory**, however long it is. When you click a device in the editor,
+  the top left shows its name and under it a line such as `50 memory`. That number is what
+  the *device* costs (a Button 50, plus 500 for each of its block codes); a device without a
+  name shows the same number. Measured in the editor: a map with 285 named devices adds up
+  exactly from its devices, wires, block codes and tiles.
 
 ### Positions
 
@@ -1389,7 +1396,7 @@ Other things it tells you:
 
 The last line is the summary. `about 600 of 100,000 map memory` is what the script adds up
 to: every device, 500 for every block code, 10 for every wire, 2 or 3 for every terrain
-tile (a tile that is painted over or cleared again counts once).
+tile (a tile that is painted over or cleared again counts once). Names cost nothing.
 
 ## The block-code language
 

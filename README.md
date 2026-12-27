@@ -758,7 +758,7 @@ that the script paints over or clears again is counted once.)
 |---|---|
 | Blocks in one block code | 75 — above that Gimkit throws the whole edit away without saying so, so the SDK refuses it. Every block counts: `property clicks = {clicks} + 1` is 6. `gkc blocks "<program>"` counts for you. Blocks added with `blocks … append` count together with the code they are added to. |
 | Block codes on one device | 6 |
-| Map memory | 100,000. Every device has its cost (a Property 10, a Trigger 40, a Button 50, a Text 60; see [docs/DEVICES.md](docs/DEVICES.md)). A block code costs 500, however small. A wire costs 10, a floor tile 2, a wall tile 3. |
+| Map memory | 100,000. Every device has its cost (a Property 10, a Trigger 40, a Button 50, a Text 60; see [docs/DEVICES.md](docs/DEVICES.md)). A block code costs 500, however small. A wire costs 10, a floor tile 2, a wall tile 3. A device's name costs nothing: the `50 memory` the editor shows under the name of a device you click is the cost of the device itself. |
 | Wall tiles in a map | 2,500 |
 | Devices of one kind | Each kind has its own most: 128 Properties, 300 Buttons, 400 Texts … (in DEVICES.md) |
 | A device's name | 64 characters |
